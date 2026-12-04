@@ -73,7 +73,7 @@ The system connects to a local MySQL schema.
 * **`rets_property`:** The active listing database containing 130+ fields, used for live search and discovery. It features a `FULLTEXT` index on listing remarks to support semantic vector search.
 * **`california_sold`:** The historical comps table containing 46 fields, utilized for market analytics, trend validation, and price modeling.
 
-See [Section 11](#11-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)).
+See [Section 12](#12-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
 
 ---
 
@@ -83,7 +83,7 @@ At a high level, OpenClaw takes the user's request from a conversation channel t
 
 ---
 
-## 5. Current Implementation (Weeks 2–7)
+## 5. Current Implementation (Weeks 2–8)
 
 Sections 1–4 describe the target design. This section describes what is built today.
 
@@ -94,7 +94,10 @@ message text + userId
       │
       ▼
 src/index.ts  route(text, userId)
-      │  keyword router for tests/scripts; in OpenClaw the model chooses (Section 9)
+      │  keyword router for tests/scripts; in OpenClaw the model chooses (Section 10)
+      │
+      ├── isKnowledgeQuestion(text)? ─yes─► knowledgeAgent()       (Week 8)
+      │                                        └── Gemini (question embedding), knowledge_chunks
       │
       ├── isMarketQuestion(text)? ──yes──► marketStatsAgent()     (Week 5)
       │                                        └── california_sold, rets_property (inventory)
@@ -112,14 +115,14 @@ src/index.ts  route(text, userId)
 AgentResult { status, intent, response, data? }
 ```
 
-In production, messages don't go through `route()`: OpenClaw's model picks the agent by calling one of the plugin's tools (see [Section 9](#9-openclaw-integration)). `route()` remains for tests and local scripts.
+In production, messages don't go through `route()`: OpenClaw's model picks the agent by calling one of the plugin's tools (see [Section 10](#10-openclaw-integration)). `route()` remains for tests and local scripts.
 
 Every agent lives in its own folder under `src/agents/` and follows the same three layers: **parse** free text into a typed filter object (`parser.ts`), **query** MySQL with parameterized SQL (`queries.ts`), then **format** the result for WhatsApp (`agent.ts`). Every agent returns the same `AgentResult` type (`src/types.ts`):
 
 | Field | Meaning |
 |---|---|
 | `status` | `success`, `needs_input` (asked a follow-up), `empty` (nothing matched), `not_ready` (e.g. no embeddings yet), `error` |
-| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation` |
+| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation`, `knowledge` |
 | `response` | ready-to-send WhatsApp text |
 | `data` | structured payload, so other agents and the orchestrator can reuse results without re-querying |
 
@@ -153,17 +156,25 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | `src/agents/recommendation/scoring.ts` | 7 | `similarityScore()`, `priceScore()`, `sqftScore()`: the hybrid 60 + 40 score |
 | `src/agents/recommendation/queries.ts` | 7 | `getListing()`, `findListingByAddress()`, `getCandidates()`, `validateWithComps()` |
 | `src/agents/recommendation/agent.ts` | 7 | `recommendationAgent()`, `compVerdict()`, `formatRecommendations()` |
+| `src/agents/knowledge/chunker.ts` | 8 | `splitSections()`, `packLines()`, `chunkDocument()`, the handbook's `chunkText()` |
+| `src/agents/knowledge/sources.ts` | 8 | `loadKnowledgeDocs()`: `knowledge/**/*.md` + `docs/market_reports/*.md`, frontmatter title/source |
+| `src/agents/knowledge/store.ts` | 8 | `knowledge_chunks` table, upserts, stale-chunk cleanup, cached `loadKnowledgeIndex()` |
+| `src/agents/knowledge/retrieve.ts` | 8 | `retrieve()`, `exactTerms()`, `keywordBoost()` |
+| `src/agents/knowledge/intent.ts` | 8 | `isKnowledgeQuestion()` |
+| `src/agents/knowledge/agent.ts` | 8 | `knowledgeAgent()`, `formatKnowledge()` |
+| `src/scripts/buildKnowledgeIndex.ts` | 8 | Knowledge indexer (`npm run index:knowledge`), writes the live column list |
+| `src/scripts/convertTrestleDocs.ts` | 8 | Trestle Property field page → Markdown (`npm run convert:trestle`) |
 | `src/scripts/buildListingEmbeddings.ts` | 6 | Resumable indexer (`npm run embed:listings`) |
 | `src/scripts/exportMarketReports.ts` | 5→8 | Per-city Markdown summaries for RAG indexing |
-| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: four tools wrapping the agents |
+| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: five tools wrapping the agents |
 | `openclaw-plugin/openclaw.plugin.json` | — | Plugin manifest: tool contracts, bundled skill |
 | `openclaw-plugin/skills/idx-real-estate/SKILL.md` | — | Instructions for OpenClaw's agent: which tool, how to answer |
 | `test/unit/*.test.ts` | — | `npm test`: no database or API key |
-| `test/integration/*.test.ts` | — | `npm run test:db`, `npm run test:semantic` |
+| `test/integration/*.test.ts` | — | `npm run test:db`, `npm run test:semantic`, `npm run test:rag` |
 
 ### Sessions
 
-`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain.
+`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain. The Week 8 knowledge agent is stateless: definitions don't depend on the conversation.
 
 ---
 
@@ -405,7 +416,7 @@ For each recommendation: average close price per sqft of residential sales in th
 
 ### Proof (WhatsApp)
 
-After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 9](#9-openclaw-integration).)
+After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 10](#10-openclaw-integration).)
 
 <img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: Irvine search, then 'more like #2' with five scored, comp-checked recommendations" width="420">
 
@@ -422,7 +433,85 @@ Scores here range 45–60 because the Irvine listings weren't embedded yet: only
 
 ---
 
-## 9. OpenClaw Integration
+## 9. Week 8: RAG Knowledge Assistant
+
+### Goal
+
+Handbook Week 8: answer questions about real estate concepts, MLS field definitions and market terminology from authoritative documents instead of the model's memory. The deliverable questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"*
+
+### Sources
+
+| Document | What it covers | Where it comes from |
+|---|---|---|
+| `knowledge/glossary.md` | ~60 terms: DOM, list-to-close ratio, months of supply, comps, escrow, cap rate, RESO, … | Written for this project in place of the Real Estate Data Analyst Primer, which isn't publicly available. Ratio definitions match how the Week 5 agent computes them. |
+| `knowledge/schema_reference.md` | Both tables' columns, including IDX legacy names (`L_SystemPrice`, `LM_Int2_3`, …) | The handbook's Data Schema Reference (pages 4–6), the "fourth source" it recommends |
+| `knowledge/generated/trestle_property_fields.md` | 637 RESO field definitions; fields that are also our columns are marked | Trestle's Property metadata page, converted by `npm run convert:trestle` |
+| `knowledge/generated/live_schema.md` | The exact columns and types of both tables | `information_schema`, written on every `npm run index:knowledge` |
+| `docs/market_reports/*.md` | Per-city market summaries | Week 5, via `npm run export:market` |
+
+Each file can start with frontmatter (`title`, `source`); the source is shown with every answer. `knowledge/raw/` (downloads) and `knowledge/generated/` are git-ignored and rebuilt by the commands above.
+
+### Pipeline
+
+```text
+Indexing (npm run index:knowledge)
+  documents ─► splitSections()  one section per heading, with its heading path
+            ─► packLines()      ~600-char chunks, ~100-char overlap, whole lines,
+                                table header repeated in every table chunk
+            ─► Gemini embedding ("title: <heading path> | text: <chunk>")
+            ─► knowledge_chunks (chunk text, full section text, source, vector)
+               only new/changed chunks are embedded (text hash); removed ones are deleted
+
+Answering ("What does DOM mean?")
+  question ─► Gemini embedding ("task: question answering | query: …")
+           ─► cosine vs every chunk + keywordBoost()
+           ─► best chunk per section → top 4 sections (≤ 9,000 chars)
+           ─► idx_knowledge result: passages + sources + "answer only from these"
+           ─► OpenClaw's model writes a short answer with a "Source:" line
+```
+
+### Design decisions
+
+- **Chunk by headings, not by character count.** The handbook's chunker cuts every 600 characters, which can split a definition or a table row. Splitting at headings first makes each glossary term and each Trestle field its own section; packing whole lines keeps table rows intact.
+- **Return whole sections ("small-to-big").** Small chunks match precisely, but the model gets the chunk's full section. The `california_sold` column table spans four chunks; a top-4 search over chunks alone could return a partial column list. Each chunk stores its section's text (up to 4,000 characters), and results are grouped by section.
+- **Exact-term boost.** Embeddings capture meaning but handle rare identifiers poorly: `LM_Int2_3` means nothing to the model. A chunk gets +0.15 when the question contains its topic (its last heading) or an identifier/acronym in its heading, +0.05 when the term is only in its text, capped at +0.3, so it can lift a chunk but not beat a much better meaning match.
+- **Question-answering embeddings.** Questions use Gemini's question-answering task prefix (added to `embeddings/gemini.ts`), documents use the title + text format with the heading path as the title.
+- **No second LLM call.** The handbook's `rag_answer()` sends the context to a separate chat model. In OpenClaw the tool's caller already is an LLM, so the tool returns the passages with knowledge-specific guidance: answer only from them, cite the source, and say the knowledge base doesn't cover it otherwise. That saves a model call per question (and free-tier quota).
+- **Routing.** "What does DOM mean?" contains market words the Week 5 parser matches, so `route()` checks `isKnowledgeQuestion()` first. A definition-style question that names a place ("What is a good time to buy in San Diego?") still goes to market stats. In OpenClaw, the skill draws the line: concepts → `idx_knowledge`, a place's numbers → `idx_market_stats`.
+- **Small index, kept in memory.** About 750 chunks. They're loaded once and reloaded only when a cheap `COUNT(*)`/`MAX(updated_at)` check shows the indexer changed the table.
+
+### Results
+
+`npm run test:rag` on real Gemini embeddings (top score and runner-up):
+
+| Question | Top section | Score | Next |
+|---|---|---|---|
+| What does DOM mean? | Glossary › Days on Market (DOM) | 0.909 | 0.775 (CDOM) |
+| What columns are in california_sold? | Live MySQL Schema › california_sold columns | 0.976 | 0.975 (Schema Reference › california_sold) |
+| What is a list-to-close ratio? | Glossary › List-to-Close Ratio | 0.987 | 0.783 |
+| What is escrow? | Glossary › Escrow | 0.966 | 0.733 |
+| What is LM_Int2_3? | Schema Reference › rets_property | 0.647 | 0.643 (legacy field names) |
+
+The legacy field name scores lowest and its top results are close together, as expected for an identifier with no meaning to the embedding model; the right sections still come first, helped by the keyword boost.
+
+### Proof (WhatsApp)
+
+The three handbook questions over WhatsApp. Answers are short, grounded in the passages and end with a source. The column answer lists 46 columns, from the live schema rather than the handbook's partial table.
+
+<img src="docs/images/week8-whatsapp-knowledge.png" alt="WhatsApp: the three handbook RAG questions answered with sources" width="640">
+
+### Testing
+
+- `npm test` (`test/unit/knowledge.test.ts`): the handbook chunker's sizes and overlap; heading paths; whole table rows and repeated headers; every `california_sold` column present in each of its chunks' section text; frontmatter; the repo's documents load (raw downloads skipped); exact-term extraction and boost; knowledge-question detection (definitions and schema yes, place-specific market questions and searches no); source formatting.
+- `npm run test:rag` (`test/integration/knowledge.test.ts`), against MySQL + Gemini: the three handbook questions retrieve the right sections, a legacy field name is explained, results are sorted and cite sources, and the router separates definitions from market questions.
+
+### Operational note: Gemini rate limits
+
+The first WhatsApp test failed with `429 RESOURCE_EXHAUSTED` from `gemini-3.5-flash-lite`: its 250K tokens-per-minute free-tier limit was exceeded. Every model call resends OpenClaw's system prompt, the skill and all tool definitions (about 14K tokens per call, judging by the fallback's usage), and a message takes at least two calls (choose a tool, then answer), so retries and resent messages add up quickly. The Gemma 4 31B fallback has a 16K tokens-per-minute limit, which barely fits one call. Waiting a minute and sending the message once worked. The knowledge tool itself only adds one embedding call per question, on a separate quota.
+
+---
+
+## 10. OpenClaw Integration
 
 ### How a WhatsApp message reaches the agents
 
@@ -434,7 +523,7 @@ WhatsApp ──► OpenClaw Gateway (channel + session) ──► OpenClaw agent
                               openclaw-plugin/index.ts  tool.execute(params)
                                                          │ sessionKey → per-conversation session
                                                          ▼
-                              propertySearchAgent / marketStatsAgent / semanticSearchAgent / recommendationAgent
+                              propertySearchAgent / marketStatsAgent / semanticSearchAgent / recommendationAgent / knowledgeAgent
                                                          │ MySQL (+ Gemini for semantic search)
                                                          ▼
                               "status: … / guidance / --- / reply"  ──► LLM writes the answer ──► WhatsApp
@@ -459,12 +548,13 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 | `idx_market_stats` | `marketStatsAgent` | `question` | `city`, `zip`, `propertyType`, `months` |
 | `idx_semantic_search` | `semanticSearchAgent` | `description` | `city`, `maxPrice`, `minBeds`, `minBaths`, `minSqft`, `propertyTypes` (one or more) |
 | `idx_recommend` | `recommendationAgent` | `request` | `resultNumber` (position in the last list shown), `address`, `listingId` |
+| `idx_knowledge` | `knowledgeAgent` | `question` | — |
 
 - **The model's understanding beats the regexes.** The model always passes the user's own words, and fills in the structured fields it understood. Agents take these as `hints`: non-null hints override what the regex parsers extracted. A request like "pasadena houses, 4 bedrooms, max 1.6m" therefore works even though the Week 2 parser only finds cities after the word "in". With no hints, behavior is unchanged; all 20 baseline replies were re-verified as identical.
 - **Several property types.** "Condos and townhomes" is passed as `propertyTypes: ["Condominium", "Townhouse"]` and becomes `L_Type_ IN (…)` in `activeListingWhere()`. The Week 2 parser also detects several types in plain text. A later single choice ("just townhomes") replaces the earlier set. Property cards now show each listing's type (House / Condo / Townhome), so results can be checked at a glance.
 - **No invented criteria.** The parameter descriptions and the skill tell the model to fill in only what the user stated. In an early test the model supplied a $1.5M budget the user never gave, just to get past the Week 4 budget question.
 - **Sessions per conversation.** Each tool gets OpenClaw's trusted tool context. `sessionIdFor()` keys the agents' session on OpenClaw's `sessionId`, falling back to `sessionKey` and then the sender id. `sessionId` is regenerated on `/new`, so a fresh chat forgets earlier filters; `sessionKey` stays the same for a WhatsApp chat across `/new`, and keying on it once carried an old $1.5M budget into a new conversation. Two chats never share search state, and `newSearch: true` clears it mid-conversation. Successful searches also state the filters they applied (e.g. "Irvine · Condo or Townhome · up to $1,500,000 · 3+ beds"), so an unexpected constraint is visible in the reply.
-- **What the model sees.** Each result is `status: <status>`, then one line of guidance for that status, then the agent's reply. The guidance tells the model to answer only from the result, to ask the follow-up on `needs_input`, and not to fall back to general knowledge on `error` (e.g. MySQL offline). The structured `data` goes in the result's `details`, not the model's text.
+- **What the model sees.** Each result is `status: <status>`, then one line of guidance for that status, then the agent's reply. The guidance tells the model to answer only from the result, to ask the follow-up on `needs_input`, and not to fall back to general knowledge on `error` (e.g. MySQL offline). `idx_knowledge` results get their own guidance: answer only from the passages, briefly, with a "Source:" line, and say so if they don't cover the question. The structured `data` goes in the result's `details`, not the model's text.
 - **Errors.** Every tool call is wrapped: an exception becomes a `status: error` result instead of a failed tool call.
 - **WhatsApp sessions (OpenClaw config).** With OpenClaw's default `session.dmScope: "main"`, every WhatsApp DM shares the agent's main session, along with CLI runs that don't pass `--session-key`. In testing, that session had built up an earlier "Irvine condos under $1.5M" conversation. It couldn't be archived, and neither `/new` from WhatsApp nor `/reset` from the CLI reset it, so the model kept passing `maxPrice: 1500000` on new questions. OpenClaw's audit log (`audit_events` in `~/.openclaw/state/openclaw.sqlite`) showed every WhatsApp tool call running under the same session id. Setting `session.dmScope: "per-channel-peer"` gives each WhatsApp chat its own session and fixed it. (A tool definition that used $1.5M as its example price was also removed, since small models copy examples.)
 - **Commands need the allowlist (OpenClaw config).** In a WhatsApp self-chat (messaging your own number), plain messages reach the agent even when your number isn't in `channels.whatsapp.allowFrom`, but chat commands don't: OpenClaw only accepts commands from authorized senders. In testing, `/new` was silently passed to the model as ordinary text, so the conversation never reset. Adding the user's own number to `channels.whatsapp.allowFrom` fixed it.
@@ -476,9 +566,9 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 `skills/idx-real-estate/SKILL.md` covers:
 - **Scope:** use the tools for any California listing or market question; never answer those from general knowledge or web search.
-- **Which tool:** property search for criteria, semantic search for style and features, market stats for market conditions, recommendations for "more like this one"; mixed questions call two tools.
+- **Which tool:** property search for criteria, semantic search for style and features, market stats for market conditions, recommendations for "more like this one", the knowledge base for definitions and field/table questions; mixed questions call two tools.
 - **Calling:** pass the user's words plus the structured fields, follow up on `needs_input`, use `newSearch` when the user starts over, and give `idx_recommend` a `resultNumber` or `address`.
-- **Answering:** keep the numbers exactly as returned, add nothing, and note that market numbers describe the dataset's date range.
+- **Answering:** keep the numbers exactly as returned, add nothing, and note that market numbers describe the dataset's date range. Knowledge answers come only from the returned passages and end with a source.
 
 ### Testing
 
@@ -499,7 +589,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 10. Runtime and Tooling
+## 11. Runtime and Tooling
 
 - TypeScript runs directly on Node (24.22.1+, which the OpenClaw submodule requires) using built-in type stripping; there is no build step.
 - Because of that, type-only imports must use `import type` / `import { type X }`, and relative imports include the `.ts` extension.
@@ -510,7 +600,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 11. Data Notes
+## 12. Data Notes
 
 Profiling the local `california_sold` import (October 2026):
 

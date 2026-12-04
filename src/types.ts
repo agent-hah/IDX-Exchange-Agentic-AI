@@ -5,7 +5,11 @@
  */
 
 export type AgentIntent =
-  "property_search" | "market_stats" | "semantic_search" | "recommendation";
+  | "property_search"
+  | "market_stats"
+  | "semantic_search"
+  | "recommendation"
+  | "knowledge";
 
 export type AgentStatus =
   | "success" // answered with data

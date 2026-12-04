@@ -8,6 +8,7 @@ import { normalize } from "./vectorMath.ts";
  * instead the text carries a task prefix:
  *   documents: "title: <title> | text: <content>"
  *   queries:   "task: search result | query: <content>"
+ *   questions: "task: question answering | query: <content>"  (Week 8 RAG)
  * gemini-embedding-001 is also supported (it uses taskType instead).
  *
  * The free tier is limited mostly by tokens per minute, so every request goes
@@ -26,7 +27,7 @@ const MAX_BATCH = 100; // requests per batchEmbedContents call
 const tpmLimit = () => config.embeddings.tokensPerMinute;
 const rpmLimit = () => config.embeddings.requestsPerMinute;
 
-export type EmbedKind = "query" | "document";
+export type EmbedKind = "query" | "question" | "document";
 
 export class DailyQuotaError extends Error {}
 
@@ -35,9 +36,9 @@ export const estimateTokens = (text: string) => Math.ceil(text.length / 4) + 4;
 
 function formatInput(text: string, kind: EmbedKind, title?: string): string {
   if (!EMBED_MODEL.startsWith("gemini-embedding-2")) return text; // 001 uses taskType
-  return kind === "query"
-    ? `task: search result | query: ${text}`
-    : `title: ${title?.trim() || "none"} | text: ${text}`;
+  if (kind === "query") return `task: search result | query: ${text}`;
+  if (kind === "question") return `task: question answering | query: ${text}`;
+  return `title: ${title?.trim() || "none"} | text: ${text}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -99,7 +100,8 @@ export async function embedBatch(
   const estTokens = texts.reduce((s, t) => s + estimateTokens(t), 0);
   const config: Record<string, unknown> = { outputDimensionality: EMBED_DIMS };
   if (!EMBED_MODEL.startsWith("gemini-embedding-2")) {
-    config.taskType = kind === "query" ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT";
+    config.taskType =
+      kind === "query" ? "RETRIEVAL_QUERY" : kind === "question" ? "QUESTION_ANSWERING" : "RETRIEVAL_DOCUMENT";
   }
   const body = JSON.stringify({
     requests: texts.map((text) => ({
@@ -146,8 +148,8 @@ export async function embedBatch(
   }
 }
 
-/** Embed a single search query. */
-export async function embedQuery(text: string): Promise<Float32Array> {
-  const { vectors } = await embedBatch([{ text }], "query");
+/** Embed a single search query ("question" for RAG questions). */
+export async function embedQuery(text: string, kind: "query" | "question" = "query"): Promise<Float32Array> {
+  const { vectors } = await embedBatch([{ text }], kind);
   return vectors[0]!;
 }

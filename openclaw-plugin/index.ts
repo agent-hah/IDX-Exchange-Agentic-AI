@@ -25,6 +25,7 @@ import type { PropertyFilters } from "../src/agents/propertySearch/parser.ts";
 import { semanticSearchAgent } from "../src/agents/semanticSearch/agent.ts";
 import type { HardFilters } from "../src/agents/semanticSearch/search.ts";
 import { recommendationAgent } from "../src/agents/recommendation/agent.ts";
+import { knowledgeAgent } from "../src/agents/knowledge/agent.ts";
 import { clearSession } from "../src/memory/session.ts";
 import type { AgentResult } from "../src/types.ts";
 
@@ -128,13 +129,26 @@ const GUIDANCE: Record<AgentResult["status"], string> = {
     "The MLS database could not be queried (MySQL offline or misconfigured). Tell the user the data is temporarily unavailable. Do not answer from general knowledge.",
 };
 
+/** Knowledge answers are grounded differently: passages to answer from, not data to relay. */
+const KNOWLEDGE_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
+  success:
+    "These are passages retrieved from the IDX knowledge base. Answer the user's question using ONLY these passages, in your own words and briefly, " +
+    "then add a short 'Source:' line naming the document(s) you used. If the passages don't answer the question, say the knowledge base doesn't cover it. " +
+    "Do not answer from general knowledge.",
+  error:
+    "The knowledge base could not be searched (MySQL offline or Gemini unavailable). Tell the user it's temporarily unavailable. Do not answer from general knowledge.",
+};
+
 /** What the model sees: status + how to use it + the agent's reply. */
 export function toToolResult(r: AgentResult): ToolResult {
+  const guidance =
+    (r.intent === "knowledge" ? KNOWLEDGE_GUIDANCE[r.status] : undefined) ??
+    GUIDANCE[r.status];
   return {
     content: [
       {
         type: "text",
-        text: `status: ${r.status}\n${GUIDANCE[r.status]}\n---\n${r.response}`,
+        text: `status: ${r.status}\n${guidance}\n---\n${r.response}`,
       },
     ],
     details: { status: r.status, intent: r.intent, data: r.data ?? null },
@@ -173,6 +187,7 @@ export const TOOL_NAMES = [
   "idx_market_stats",
   "idx_semantic_search",
   "idx_recommend",
+  "idx_knowledge",
 ] as const;
 
 function propertySearchTool(ctx: ToolContext): AgentTool {
@@ -422,11 +437,37 @@ function recommendTool(ctx: ToolContext): AgentTool {
   };
 }
 
+function knowledgeTool(): AgentTool {
+  return {
+    name: "idx_knowledge",
+    label: "Real estate knowledge base",
+    catalogMode: "direct-only",
+    description:
+      "Look up definitions and explanations in the IDX knowledge base (RAG over a real estate glossary, the MLS schema reference, " +
+      "Trestle/RESO field definitions and the Week 5 market summaries). Use for concept and data questions: " +
+      "'what does DOM mean?', 'what is a list-to-close ratio?', 'what columns are in california_sold?', 'what is L_SystemPrice?', 'what is escrow?'. " +
+      "Not for live numbers about a specific place (use idx_market_stats) or for listings.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["question"],
+      properties: {
+        question: str("The user's question, in their own words."),
+      },
+    },
+    async execute(_id, p) {
+      return safely("knowledge", async () =>
+        knowledgeAgent(String(p.question ?? "")),
+      );
+    },
+  };
+}
+
 const plugin = {
   id: "idx-exchange",
   name: "IDX Exchange Real Estate",
   description:
-    "California MLS property search, market statistics and semantic search over the IDX Exchange datasets.",
+    "California MLS property search, market statistics, semantic search, recommendations and a real estate knowledge base over the IDX Exchange datasets.",
   configSchema: {
     type: "object",
     additionalProperties: false,
@@ -451,6 +492,9 @@ const plugin = {
     });
     api.registerTool((ctx) => recommendTool(ctx), {
       name: "idx_recommend",
+    });
+    api.registerTool(() => knowledgeTool(), {
+      name: "idx_knowledge",
     });
   },
 };

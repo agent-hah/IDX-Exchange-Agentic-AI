@@ -5,6 +5,8 @@ import { semanticSearchAgent } from "./agents/semanticSearch/agent.ts";
 import { isSemanticQuery } from "./agents/semanticSearch/intent.ts";
 import { recommendationAgent } from "./agents/recommendation/agent.ts";
 import { isRecommendationQuery } from "./agents/recommendation/intent.ts";
+import { knowledgeAgent } from "./agents/knowledge/agent.ts";
+import { isKnowledgeQuestion } from "./agents/knowledge/intent.ts";
 import type { AgentResult } from "./types.ts";
 
 /**
@@ -15,6 +17,8 @@ export async function route(
   text: string,
   userId: string,
 ): Promise<AgentResult> {
+  // Before market stats: "What does DOM mean?" mentions a market word but asks for a definition.
+  if (isKnowledgeQuestion(text)) return knowledgeAgent(text); // Week 8
   if (isMarketQuestion(text)) return marketStatsAgent(text, userId); // Week 5
   if (isRecommendationQuery(text)) return recommendationAgent(text, userId); // Week 7
   if (isSemanticQuery(text)) return semanticSearchAgent(text, userId); // Week 6

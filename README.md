@@ -2,7 +2,7 @@
 
 AI Agentic Engineer internship project for IDX Exchange (Summer 2026).
 
-An OpenClaw-based multi-agent assistant that answers real estate questions over real California MLS data: natural-language property search, multi-turn conversations, market analytics, semantic search and "more like this" recommendations today, with RAG, orchestration and email workflows to come.
+An OpenClaw-based multi-agent assistant that answers real estate questions over real California MLS data: natural-language property search, multi-turn conversations, market analytics, semantic search, "more like this" recommendations and a RAG knowledge assistant today, with orchestration and email workflows to come.
 
 ## Status
 
@@ -17,7 +17,8 @@ An OpenClaw-based multi-agent assistant that answers real estate questions over 
 | 6 | Embeddings & semantic search | Done |
 | — | OpenClaw integration (tool plugin) | Done: the agents answer over WhatsApp |
 | 7 | Recommendation engine | Done ([proof](#week-7-on-whatsapp)) |
-| 8–12 | RAG, orchestration, WhatsApp, email, capstone | Upcoming |
+| 8 | RAG knowledge assistant | Done ([proof](#week-8-on-whatsapp)) |
+| 9–12 | Orchestration, WhatsApp, email, capstone | Upcoming |
 
 See [architecture_documentation.md](architecture_documentation.md) for how the pieces fit together and a file-by-file code map.
 
@@ -119,7 +120,7 @@ The agents reach OpenClaw through a tool plugin in `openclaw-plugin/`. Install i
 
 ```bash
 openclaw plugins install --link ./openclaw-plugin
-openclaw plugins inspect idx-exchange --runtime     # should list idx_property_search, idx_market_stats, idx_semantic_search, idx_recommend
+openclaw plugins inspect idx-exchange --runtime     # should list idx_property_search, idx_market_stats, idx_semantic_search, idx_recommend, idx_knowledge
 openclaw skills list | grep idx-real-estate          # the bundled skill that tells the agent to use these tools
 ```
 
@@ -172,22 +173,44 @@ npm run embed:listings                                            # everything (
 
 On the Gemini free tier, the full ~55K listings takes many hours because of the tokens-per-minute limit. If it hits the daily quota, it stops cleanly; run it again later and it picks up where it left off.
 
-### 8. Check that everything works
+### 8. Build the knowledge index (Week 8)
+
+The RAG assistant answers definition and data questions from indexed documents. Build its sources, then embed them:
+
+```bash
+mkdir -p knowledge/raw && curl -sSL -o knowledge/raw/trestle_property.html \
+  https://api.cotality.com/trestle/Documentation/MetaData/Resource/Property
+npm run convert:trestle                  # → knowledge/generated/trestle_property_fields.md
+npm run export:market                    # → docs/market_reports/*.md (Week 5 summaries)
+npm run index:knowledge -- --dry-run     # documents and chunk counts, no API calls
+npm run index:knowledge                  # ~750 chunks, a few minutes on the free tier
+```
+
+Re-run `npm run index:knowledge` after editing anything under `knowledge/` or re-exporting the market summaries; only changed chunks are re-embedded. `knowledge/raw/` and `knowledge/generated/` are git-ignored, so run these steps after cloning.
+
+### 9. Check that everything works
 
 ```bash
 npm test                # unit tests: parsers, routing, vector math, formatting (no database or API key)
 npm run test:db         # Weeks 2–5 and 7 against MySQL
 npm run test:semantic   # Week 6 against MySQL + Gemini (needs some embedded listings)
+npm run test:rag        # Week 8 against MySQL + Gemini (needs the knowledge index)
 npm run typecheck
 ```
 
-Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*.
+Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"*
 
 #### Week 7 on WhatsApp
 
 A fresh chat (`/new`), a search, then *"more like #2"*: five similar active listings, each with a match score and a sold-comps check. (Taken before the `[Chief of Staff]` reply prefix was turned off.)
 
 <img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: a search for 3-bedroom homes in Irvine under $1.5M, then 'more like #2' returns five similar listings with match scores and comp checks" width="420">
+
+#### Week 8 on WhatsApp
+
+The handbook's three RAG questions, answered from the indexed documents with a source line. The column list (46 columns) comes from the live MySQL schema, not the handbook.
+
+<img src="docs/images/week8-whatsapp-knowledge.png" alt="WhatsApp: 'What does DOM mean?', 'What are the columns in california_sold?' and 'What is a list-to-close ratio?' answered from the knowledge base, with sources" width="640">
 
 ---
 
@@ -198,7 +221,10 @@ A fresh chat (`/new`), a search, then *"more like #2"*: five similar active list
 | `npm test` | Unit tests (`test/unit/`, no database or API key): Week 2 and Week 5 parsers, Week 6 routing, vector math and listing text, shared SQL/formatting helpers, and a guard that the embedded text hasn't changed |
 | `npm run test:db` | Integration tests against MySQL (`test/integration/`): multi-turn search, filters and the 50-row cap, market reports and SQL sanity checks, routing |
 | `npm run test:semantic` | Week 6 against MySQL + Gemini: semantic queries, ordering, hard filters, self-retrieval, routing |
+| `npm run test:rag` | Week 8 against MySQL + Gemini: the three handbook questions, a legacy field name, source citations, routing |
 | `npm run export:market` | Writes Markdown market summaries to `docs/market_reports/` (Week 8 RAG source). Pass city names to override the default list: `npm run export:market -- Irvine "San Diego"` |
+| `npm run convert:trestle` | Week 8: converts the downloaded Trestle Property field page (`knowledge/raw/trestle_property.html`) to Markdown |
+| `npm run index:knowledge` | Week 8: writes the live column list, chunks every knowledge document, embeds new/changed chunks into `knowledge_chunks`, removes stale ones. Flags: `--dry-run`, `--force`, `--no-live-schema` |
 | `npm run embed:listings` | Week 6: embed active listings into `listing_embeddings`. Flags: `--dry-run`, `--city <name>` (repeatable), `--limit <n>`, `--max-chars <n>`, `--force` |
 | `npm run typecheck` | TypeScript type check (`tsc --noEmit`) |
 
@@ -238,6 +264,12 @@ Questions without a location get a statewide leaderboard of the busiest cities. 
 - **Comps check:** each of the top 5 is compared with residential sales in the same city within ±20% of its size over the data's last 6 months: comp price = average $/sqft × its sqft, then "below / in line with / above comps".
 - **Session:** the recommendations become the new `lastResults`, so *"more like #3"* chains.
 
+**Week 8: RAG knowledge assistant.** `knowledgeAgent` answers concept and data questions like *"What does DOM mean?"* or *"What columns are in california_sold?"* from indexed documents instead of the model's memory.
+- **Sources:** a real estate glossary (written for this project in place of the Real Estate Data Analyst Primer, which isn't publicly available), the handbook's schema reference (for IDX legacy fields like `LM_Int2_3`), Trestle's RESO field definitions, the live MySQL column list, and the Week 5 market summaries.
+- **Indexing (once):** documents are split at their headings, packed into ~600-character chunks with ~100 characters of overlap (whole lines, table headers repeated), embedded with Gemini and stored in `knowledge_chunks`.
+- **Retrieval:** the question is embedded, scored against every chunk (cosine similarity plus a small boost for exact terms like `DOM` or `california_sold`), and the top 4 *sections* come back whole, so a table isn't cut off.
+- **Answer:** OpenClaw's model writes the reply from those passages only, with a "Source:" line. The handbook's separate LLM call isn't needed, because OpenClaw's model already is one.
+
 ---
 
 ## Repository structure
@@ -265,6 +297,13 @@ src/
       scoring.ts            hybrid similarity score (structured 60 + semantic 40)
       queries.ts            target lookup, candidates, sold-comps check
       agent.ts              ranking, comp verdicts, WhatsApp formatting
+    knowledge/            Week 8 (RAG)
+      chunker.ts            heading-aware chunking (600/100), table headers kept
+      sources.ts            which documents get indexed
+      store.ts              knowledge_chunks table + cached in-memory index
+      retrieve.ts           question → top sections (cosine + exact-term boost)
+      intent.ts             definition / schema question detection
+      agent.ts              passages + sources for the model
   db/
     connection.ts         MySQL connection pool + query() helper
     listingFilters.ts     The one place filters become SQL over rets_property
@@ -278,11 +317,15 @@ src/
   scripts/
     buildListingEmbeddings.ts  Week 6: resumable listing indexer
     exportMarketReports.ts     Week 5 → Week 8: Markdown market summaries
+    buildKnowledgeIndex.ts     Week 8: chunk + embed the knowledge documents
+    convertTrestleDocs.ts      Week 8: Trestle field page (HTML) → Markdown
+knowledge/                Week 8 RAG sources: glossary.md, schema_reference.md
+  raw/, generated/          downloaded / generated sources (git-ignored)
 test/
   unit/                   No database or API key needed (npm test)
-  integration/            Need MySQL, and Gemini for semantic search (npm run test:db / test:semantic)
+  integration/            Need MySQL, and Gemini for semantic search and RAG (npm run test:db / test:semantic / test:rag)
 openclaw-plugin/          OpenClaw tool plugin: exposes the agents as tools
-  index.ts                register(api): idx_property_search, idx_market_stats, idx_semantic_search, idx_recommend
+  index.ts                register(api): idx_property_search, idx_market_stats, idx_semantic_search, idx_recommend, idx_knowledge
   openclaw.plugin.json    manifest (tool contracts, bundled skills)
   skills/idx-real-estate/ SKILL.md telling OpenClaw's agent when to use the tools
 openclaw/                 OpenClaw framework (git submodule)
@@ -328,4 +371,7 @@ The handbook describes `california_sold` as covering 2021–2025. The copy used 
 - **`SyntaxError: ... does not provide an export named 'X'`**: a type is being imported without the `type` keyword. Use `import type { X }` or `import { type X }`, and include the `.ts` extension in relative imports.
 - **Market stats SQL errors near `OVER`**: MySQL is older than 8.0.
 - **Semantic search says "isn't set up yet"**: no embeddings exist; run `npm run embed:listings`.
+- **Knowledge questions say "the knowledge base isn't indexed yet"**: run `npm run index:knowledge` (see setup step 8).
+- **WhatsApp stops replying, and `openclaw channels status` shows `ENOTFOUND web.whatsapp.com` … stopped**: the network dropped (e.g. sleep or a Wi-Fi change) and the channel didn't reconnect. Run `openclaw gateway restart`. If it keeps failing, check `nslookup web.whatsapp.com`; some networks block WhatsApp.
+- **WhatsApp replies with a Gemini `429 … RESOURCE_EXHAUSTED` error**: the chat model's tokens-per-minute limit was hit. Every model call resends OpenClaw's prompt and tool definitions (about 14K tokens), and one message takes at least two calls, so retries and resent messages add up fast. Wait a minute and send the message once. The Gemma fallback can't help here: its 16K tokens-per-minute limit barely fits one call.
 - **`Gemini embeddings 429` repeating, or the indexer stops with "daily embedding quota reached"**: that's the free-tier limit. Leave it and re-run later, or lower `EMBED_TPM` in `.env` if 429s are frequent.

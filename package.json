@@ -6,8 +6,11 @@
     "test": "node --test test/unit/*.test.ts",
     "test:db": "node --test --test-concurrency=1 test/integration/propertySearch.test.ts test/integration/marketStats.test.ts test/integration/recommendation.test.ts",
     "test:semantic": "node --test test/integration/semanticSearch.test.ts",
+    "test:rag": "node --test test/integration/knowledge.test.ts",
     "typecheck": "tsc --noEmit",
     "embed:listings": "node src/scripts/buildListingEmbeddings.ts",
+    "index:knowledge": "node src/scripts/buildKnowledgeIndex.ts",
+    "convert:trestle": "node src/scripts/convertTrestleDocs.ts",
     "export:market": "node src/scripts/exportMarketReports.ts"
   },
   "devDependencies": {
