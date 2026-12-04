@@ -73,7 +73,7 @@ The system connects to a local MySQL schema.
 * **`rets_property`:** The active listing database containing 130+ fields, used for live search and discovery. It features a `FULLTEXT` index on listing remarks to support semantic vector search.
 * **`california_sold`:** The historical comps table containing 46 fields, utilized for market analytics, trend validation, and price modeling.
 
-See [Section 12](#12-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
+See [Section 13](#13-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
 
 ---
 
@@ -83,7 +83,7 @@ At a high level, OpenClaw takes the user's request from a conversation channel t
 
 ---
 
-## 5. Current Implementation (Weeks 2–8)
+## 5. Current Implementation (Weeks 2–9)
 
 Sections 1–4 describe the target design. This section describes what is built today.
 
@@ -93,36 +93,36 @@ Sections 1–4 describe the target design. This section describes what is built 
 message text + userId
       │
       ▼
-src/index.ts  route(text, userId)
-      │  keyword router for tests/scripts; in OpenClaw the model chooses (Section 10)
-      │
-      ├── isKnowledgeQuestion(text)? ─yes─► knowledgeAgent()       (Week 8)
-      │                                        └── Gemini (question embedding), knowledge_chunks
-      │
-      ├── isMarketQuestion(text)? ──yes──► marketStatsAgent()     (Week 5)
-      │                                        └── california_sold, rets_property (inventory)
-      │
-      ├── isRecommendationQuery(text)? ─yes─► recommendationAgent()  (Week 7)
-      │                                        └── session lastResults, rets_property,
-      │                                            listing_embeddings, california_sold (comps)
-      │
-      ├── isSemanticQuery(text)?  ──yes──► semanticSearchAgent()  (Week 6)
-      │                                        └── Gemini (query embedding), listing_embeddings, rets_property
-      │
-      └── otherwise ─────────────────────► propertySearchAgent()  (Weeks 2–4)
-                                               └── rets_property
+src/index.ts  route(text, userId) ──► orchestrate()                      (Week 9, Section 10)
+      │  in OpenClaw: the idx_assistant tool, or the model calls a specialist tool directly
       ▼
+planTasks(): split into clauses, classify each (first match wins)
+      │
+      ├── isKnowledgeQuestion?      ──► knowledgeAgent()        (Week 8)
+      │                                  └── Gemini (question embedding), knowledge_chunks
+      ├── isMarketQuestion?         ──► marketStatsAgent()      (Week 5)
+      │                                  └── california_sold, rets_property (inventory)
+      ├── isRecommendationQuery?    ──► recommendationAgent()   (Week 7)
+      │                                  └── session lastResults, rets_property,
+      │                                      listing_embeddings, california_sold (comps)
+      ├── search + isSemanticQuery? ──► semanticSearchAgent()   (Week 6)
+      │                                  └── Gemini (query embedding), listing_embeddings, rets_property
+      └── search criteria           ──► propertySearchAgent()   (Weeks 2–4)
+                                         └── rets_property
+      │
+      ▼  one agent → its AgentResult unchanged
+      ▼  several → run in parallel, shared city, merged AgentResult (intent "mixed")
 AgentResult { status, intent, response, data? }
 ```
 
-In production, messages don't go through `route()`: OpenClaw's model picks the agent by calling one of the plugin's tools (see [Section 10](#10-openclaw-integration)). `route()` remains for tests and local scripts.
+In OpenClaw, the model either sends the whole message to the orchestrator (`idx_assistant`) or calls a specialist tool directly when it can fill in structured details (see [Section 11](#11-openclaw-integration)). `route()` is the same orchestrator, for tests and local scripts.
 
 Every agent lives in its own folder under `src/agents/` and follows the same three layers: **parse** free text into a typed filter object (`parser.ts`), **query** MySQL with parameterized SQL (`queries.ts`), then **format** the result for WhatsApp (`agent.ts`). Every agent returns the same `AgentResult` type (`src/types.ts`):
 
 | Field | Meaning |
 |---|---|
 | `status` | `success`, `needs_input` (asked a follow-up), `empty` (nothing matched), `not_ready` (e.g. no embeddings yet), `error` |
-| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation`, `knowledge` |
+| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation`, `knowledge`, or `mixed` (the orchestrator merged several) |
 | `response` | ready-to-send WhatsApp text |
 | `data` | structured payload, so other agents and the orchestrator can reuse results without re-querying |
 
@@ -132,7 +132,9 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 
 | File | Week | Responsibility |
 |---|---|---|
-| `src/index.ts` | — | Temporary keyword router: `route(text, userId)` → agent |
+| `src/index.ts` | — | `route(text, userId)` → the orchestrator |
+| `src/orchestrator/plan.ts` | 9 | `splitClauses()`, `classify()`, `planTasks()` |
+| `src/orchestrator/orchestrate.ts` | 9 | `orchestrate()`, `AGENTS`, `cityIn()`, `combinedStatus()`, `combineResults()` |
 | `src/config.ts` | — | All environment settings, read once from `.env` |
 | `src/types.ts` | — | `AgentResult`, `AgentStatus`, `AgentIntent` |
 | `src/db/connection.ts` | 3 | mysql2 connection pool; `query<T>(sql, params)` |
@@ -166,7 +168,7 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | `src/scripts/convertTrestleDocs.ts` | 8 | Trestle Property field page → Markdown (`npm run convert:trestle`) |
 | `src/scripts/buildListingEmbeddings.ts` | 6 | Resumable indexer (`npm run embed:listings`) |
 | `src/scripts/exportMarketReports.ts` | 5→8 | Per-city Markdown summaries for RAG indexing |
-| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: five tools wrapping the agents |
+| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: five specialist tools plus `idx_assistant` (the orchestrator) |
 | `openclaw-plugin/openclaw.plugin.json` | — | Plugin manifest: tool contracts, bundled skill |
 | `openclaw-plugin/skills/idx-real-estate/SKILL.md` | — | Instructions for OpenClaw's agent: which tool, how to answer |
 | `test/unit/*.test.ts` | — | `npm test`: no database or API key |
@@ -174,7 +176,7 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 
 ### Sessions
 
-`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain. The Week 8 knowledge agent is stateless: definitions don't depend on the conversation.
+`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain. The Week 8 knowledge agent is stateless: definitions don't depend on the conversation. The Week 9 orchestrator keeps no state of its own; the agents it runs use the same session as when called directly, so a search started in a mixed message continues with the next message.
 
 ---
 
@@ -416,7 +418,7 @@ For each recommendation: average close price per sqft of residential sales in th
 
 ### Proof (WhatsApp)
 
-After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 10](#10-openclaw-integration).)
+After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 11](#11-openclaw-integration).)
 
 <img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: Irvine search, then 'more like #2' with five scored, comp-checked recommendations" width="420">
 
@@ -477,7 +479,7 @@ Answering ("What does DOM mean?")
 - **Exact-term boost.** Embeddings capture meaning but handle rare identifiers poorly: `LM_Int2_3` means nothing to the model. A chunk gets +0.15 when the question contains its topic (its last heading) or an identifier/acronym in its heading, +0.05 when the term is only in its text, capped at +0.3, so it can lift a chunk but not beat a much better meaning match.
 - **Question-answering embeddings.** Questions use Gemini's question-answering task prefix (added to `embeddings/gemini.ts`), documents use the title + text format with the heading path as the title.
 - **No second LLM call.** The handbook's `rag_answer()` sends the context to a separate chat model. In OpenClaw the tool's caller already is an LLM, so the tool returns the passages with knowledge-specific guidance: answer only from them, cite the source, and say the knowledge base doesn't cover it otherwise. That saves a model call per question (and free-tier quota).
-- **Routing.** "What does DOM mean?" contains market words the Week 5 parser matches, so `route()` checks `isKnowledgeQuestion()` first. A definition-style question that names a place ("What is a good time to buy in San Diego?") still goes to market stats. In OpenClaw, the skill draws the line: concepts → `idx_knowledge`, a place's numbers → `idx_market_stats`.
+- **Routing.** "What does DOM mean?" contains market words the Week 5 parser matches, so the router (since Week 9, `classify()`) checks `isKnowledgeQuestion()` first. A definition-style question that names a place ("What is a good time to buy in San Diego?") still goes to market stats. In OpenClaw, the skill draws the line: concepts → `idx_knowledge`, a place's numbers → `idx_market_stats`.
 - **Small index, kept in memory.** About 750 chunks. They're loaded once and reloaded only when a cheap `COUNT(*)`/`MAX(updated_at)` check shows the indexer changed the table.
 
 ### Results
@@ -511,7 +513,66 @@ The first WhatsApp test failed with `429 RESOURCE_EXHAUSTED` from `gemini-3.5-fl
 
 ---
 
-## 10. OpenClaw Integration
+## 10. Week 9: Multi-Agent Orchestration
+
+### Goal
+
+Handbook Week 9: one entry point that routes every message to the right agent, or splits it across several, and returns one unified reply. The handbook's example: *"Find me affordable homes in Pasadena and tell me whether prices are rising"* → property search and market stats in parallel, merged. (The handbook's email agent comes in Week 11; today the registry has five agents.)
+
+### Pipeline
+
+```text
+"Find me affordable homes in Pasadena and tell me whether prices are rising."
+   │  splitClauses()   at sentence breaks, and at "and / also / plus / then" + a new request word
+   ▼
+["Find me affordable homes in Pasadena", "tell me whether prices are rising."]
+   │  classify()       each clause, with the agents' own detectors (same priority as the old router)
+   ▼
+[property_search, market_stats]
+   │  cityIn(message) = "Pasadena" → passed to the market part (its clause names no city)
+   │  Promise.allSettled([propertySearchAgent(…), marketStatsAgent(…, { city: "Pasadena" })])
+   ▼
+combineResults()  →  { intent: "mixed", status, response: "🏠 Listings … ━━━ … 📈 Market …", data: { parts } }
+```
+
+### Design decisions
+
+- **Classification by clause, using the existing detectors.** Each agent already knew how to recognize its questions (`isKnowledgeQuestion`, `isMarketQuestion`, `isRecommendationQuery`, `isSemanticQuery`). The orchestrator reuses them, in the old router's priority order, on each clause. Property search used to be the router's fallback; per clause it needs a positive signal (`SEARCH`: an action plus a kind of home, or criteria like "3 bed" or "under $1M"), or every leftover phrase would start a search.
+- **Careful splitting.** "and" only splits when a new request follows ("and tell…", "and what's…"), so "homes with a pool and a view" stays one request. A clause with no signal ("What about condos?", "Thanks!") joins the request before it, which keeps "Is now a good time to buy in San Diego? What about condos?" a single market question about condos.
+- **Single requests are unchanged.** If the plan has one agent, the whole message goes to it and its result comes back as is. Every earlier routing test passes untouched.
+- **Shared context, not shared state.** The city named in the message is passed as a hint to parts that don't name their own; a part that names one keeps it ("…homes in San Diego and tell me if prices are rising in Irvine"). The agents run in parallel, so passing the city directly is more reliable than one agent reading what another wrote to the session.
+- **Failure isolation.** `Promise.allSettled` instead of `Promise.all`: if one agent throws, the others' answers still come back, and only that section says it couldn't be answered.
+- **One overall status.** Any answered part makes the reply `success`; otherwise a follow-up question makes it `needs_input`; `error` only if every part failed. The plugin gives mixed replies their own guidance: relay every section, ask any follow-up a section contains, and say which part is unavailable.
+- **Capped at 3 agents** per message, to keep replies readable and model calls bounded.
+- **Testable without a database.** `orchestrate()` takes the agent registry as an optional parameter, so the unit tests run it with fake agents (timing, city sharing, failures).
+
+### In OpenClaw
+
+The `idx_assistant` tool sends the user's whole message (and optional `newSearch`) to `orchestrate()`. The five specialist tools remain: for a single request, the model can still pass structured fields (budget, bedrooms, ZIP, result number) that the regex parsers would miss. The skill tells the model to use `idx_assistant` for mixed requests or when unsure.
+
+### Proof (WhatsApp)
+
+The handbook's mixed request in one message: a Pasadena market snapshot ($1.29M median, seller's market) and the search's budget question in one reply. The follow-ups "Under $1.3M" and "3 bedrooms" then continued the search and returned Pasadena listings under budget.
+
+<img src="docs/images/week9-whatsapp-orchestrator.png" alt="WhatsApp: the handbook's mixed request answered with a market snapshot and a budget question, then follow-ups return listings" width="640">
+
+### Testing
+
+- `npm test` (`test/unit/orchestrator.test.ts`, 23 tests):
+  - splitting: sentence breaks and "and/also" before a new request, not inside one
+  - the handbook example and four other mixed requests plan the right agents
+  - nine single requests route exactly as the old router did
+  - clauses with no signal join the request around them; at most 3 agents
+  - with fake agents: two 100 ms agents finish in under 190 ms (parallel); the market part gets the shared city, a part with its own city keeps it; a failing agent leaves the others' answers intact; a single request returns the agent's result unchanged; combined status and formatting
+- `npm run test:db` (`test/integration/orchestrator.test.ts`), against MySQL:
+  - the handbook example: property search asks for a budget, market stats answers for Pasadena
+  - a fully specified search plus a market question: both parts succeed
+  - single requests still go to one agent
+  - a follow-up after a mixed message continues the search conversation
+
+---
+
+## 11. OpenClaw Integration
 
 ### How a WhatsApp message reaches the agents
 
@@ -523,6 +584,7 @@ WhatsApp ──► OpenClaw Gateway (channel + session) ──► OpenClaw agent
                               openclaw-plugin/index.ts  tool.execute(params)
                                                          │ sessionKey → per-conversation session
                                                          ▼
+                              orchestrate() (idx_assistant) or one agent directly:
                               propertySearchAgent / marketStatsAgent / semanticSearchAgent / recommendationAgent / knowledgeAgent
                                                          │ MySQL (+ Gemini for semantic search)
                                                          ▼
@@ -549,6 +611,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 | `idx_semantic_search` | `semanticSearchAgent` | `description` | `city`, `maxPrice`, `minBeds`, `minBaths`, `minSqft`, `propertyTypes` (one or more) |
 | `idx_recommend` | `recommendationAgent` | `request` | `resultNumber` (position in the last list shown), `address`, `listingId` |
 | `idx_knowledge` | `knowledgeAgent` | `question` | — |
+| `idx_assistant` | `orchestrate()` (Week 9) | `message` | `newSearch` |
 
 - **The model's understanding beats the regexes.** The model always passes the user's own words, and fills in the structured fields it understood. Agents take these as `hints`: non-null hints override what the regex parsers extracted. A request like "pasadena houses, 4 bedrooms, max 1.6m" therefore works even though the Week 2 parser only finds cities after the word "in". With no hints, behavior is unchanged; all 20 baseline replies were re-verified as identical.
 - **Several property types.** "Condos and townhomes" is passed as `propertyTypes: ["Condominium", "Townhouse"]` and becomes `L_Type_ IN (…)` in `activeListingWhere()`. The Week 2 parser also detects several types in plain text. A later single choice ("just townhomes") replaces the earlier set. Property cards now show each listing's type (House / Condo / Townhome), so results can be checked at a glance.
@@ -566,7 +629,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 `skills/idx-real-estate/SKILL.md` covers:
 - **Scope:** use the tools for any California listing or market question; never answer those from general knowledge or web search.
-- **Which tool:** property search for criteria, semantic search for style and features, market stats for market conditions, recommendations for "more like this one", the knowledge base for definitions and field/table questions; mixed questions call two tools.
+- **Which tool:** property search for criteria, semantic search for style and features, market stats for market conditions, recommendations for "more like this one", the knowledge base for definitions and field/table questions, and `idx_assistant` (the orchestrator) for mixed requests or when unsure.
 - **Calling:** pass the user's words plus the structured fields, follow up on `needs_input`, use `newSearch` when the user starts over, and give `idx_recommend` a `resultNumber` or `address`.
 - **Answering:** keep the numbers exactly as returned, add nothing, and note that market numbers describe the dataset's date range. Knowledge answers come only from the returned passages and end with a source.
 
@@ -589,7 +652,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 11. Runtime and Tooling
+## 12. Runtime and Tooling
 
 - TypeScript runs directly on Node (24.22.1+, which the OpenClaw submodule requires) using built-in type stripping; there is no build step.
 - Because of that, type-only imports must use `import type` / `import { type X }`, and relative imports include the `.ts` extension.
@@ -600,7 +663,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 12. Data Notes
+## 13. Data Notes
 
 Profiling the local `california_sold` import (October 2026):
 

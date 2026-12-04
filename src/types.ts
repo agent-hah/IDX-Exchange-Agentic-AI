@@ -9,7 +9,8 @@ export type AgentIntent =
   | "market_stats"
   | "semantic_search"
   | "recommendation"
-  | "knowledge";
+  | "knowledge"
+  | "mixed"; // Week 9: the orchestrator combined several agents' replies
 
 export type AgentStatus =
   | "success" // answered with data

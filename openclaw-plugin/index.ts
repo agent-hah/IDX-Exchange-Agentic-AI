@@ -26,6 +26,7 @@ import { semanticSearchAgent } from "../src/agents/semanticSearch/agent.ts";
 import type { HardFilters } from "../src/agents/semanticSearch/search.ts";
 import { recommendationAgent } from "../src/agents/recommendation/agent.ts";
 import { knowledgeAgent } from "../src/agents/knowledge/agent.ts";
+import { orchestrate } from "../src/orchestrator/orchestrate.ts";
 import { clearSession } from "../src/memory/session.ts";
 import type { AgentResult } from "../src/types.ts";
 
@@ -139,10 +140,22 @@ const KNOWLEDGE_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
     "The knowledge base could not be searched (MySQL offline or Gemini unavailable). Tell the user it's temporarily unavailable. Do not answer from general knowledge.",
 };
 
+/** Week 9: an orchestrated reply combines several agents' answers, each under its own heading. */
+const MIXED_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
+  success:
+    "This reply combines answers from several IDX agents, one section per part of the user's message. Relay every section (you may shorten each for chat) " +
+    "without adding listings, prices or statistics that aren't in it. If a section asks a follow-up question, ask it. If a section says it couldn't be answered, " +
+    "tell the user that part is temporarily unavailable. Definition sections: answer only from their passages and name the source.",
+  needs_input:
+    "Part of the user's request needs more information. Ask the follow-up question(s) shown and call idx_assistant again with the user's answer. " +
+    "If a section says it couldn't be answered or hit an issue, tell the user that part is temporarily unavailable.",
+};
+
 /** What the model sees: status + how to use it + the agent's reply. */
 export function toToolResult(r: AgentResult): ToolResult {
   const guidance =
     (r.intent === "knowledge" ? KNOWLEDGE_GUIDANCE[r.status] : undefined) ??
+    (r.intent === "mixed" ? MIXED_GUIDANCE[r.status] : undefined) ??
     GUIDANCE[r.status];
   return {
     content: [
@@ -188,6 +201,7 @@ export const TOOL_NAMES = [
   "idx_semantic_search",
   "idx_recommend",
   "idx_knowledge",
+  "idx_assistant",
 ] as const;
 
 function propertySearchTool(ctx: ToolContext): AgentTool {
@@ -463,11 +477,44 @@ function knowledgeTool(): AgentTool {
   };
 }
 
+/** Week 9: the single entry point. The orchestrator decides which agents to run. */
+function assistantTool(ctx: ToolContext): AgentTool {
+  return {
+    name: "idx_assistant",
+    label: "IDX assistant (orchestrator)",
+    catalogMode: "direct-only",
+    description:
+      "Single entry point to every IDX agent. Send the user's whole message: the orchestrator works out which agents it needs " +
+      "(listings search, description search, market stats, similar homes, definitions), runs several in parallel when the message asks for more than one thing, " +
+      "and returns one combined reply. Use it for mixed requests like 'find affordable homes in Pasadena and tell me whether prices are rising', " +
+      "or when unsure which tool fits. For a single request where you can fill in structured fields (budget, bedrooms, ZIP, result number), the specialist idx_* tool is better.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["message"],
+      properties: {
+        message: str("The user's message, in their own words (the whole message, not a summary)."),
+        newSearch: {
+          type: "boolean",
+          description: "True when the user starts over or switches to a different search, to clear earlier search filters.",
+        },
+      },
+    },
+    async execute(_id, p) {
+      return safely("mixed", async () => {
+        const userId = sessionIdFor(ctx);
+        if (p.newSearch === true) clearSession(userId);
+        return orchestrate(String(p.message ?? ""), userId);
+      });
+    },
+  };
+}
+
 const plugin = {
   id: "idx-exchange",
   name: "IDX Exchange Real Estate",
   description:
-    "California MLS property search, market statistics, semantic search, recommendations and a real estate knowledge base over the IDX Exchange datasets.",
+    "California MLS property search, market statistics, semantic search, recommendations, a real estate knowledge base and an orchestrator over the IDX Exchange datasets.",
   configSchema: {
     type: "object",
     additionalProperties: false,
@@ -495,6 +542,9 @@ const plugin = {
     });
     api.registerTool(() => knowledgeTool(), {
       name: "idx_knowledge",
+    });
+    api.registerTool((ctx) => assistantTool(ctx), {
+      name: "idx_assistant",
     });
   },
 };
