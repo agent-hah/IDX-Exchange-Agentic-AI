@@ -310,7 +310,7 @@ All of these are configurable in `.env` (`GEMINI_EMBED_MODEL`, `EMBED_DIMS`). Ve
 
 ### What gets embedded
 
-`buildListingText()` combines the handbook's structured fields (type, city, beds, baths, sqft, year built, price) with the descriptive ones (`ArchitecturalStyle`, `View`, private pool, `AssociationAmenities`, `SubdivisionName`), then appends `L_Remarks`. Remarks are cleaned of HTML and entities and capped at 1,000 characters, cut at a sentence boundary when possible; the average is about 1,300. The cap keeps the full index around 15M tokens on the free tier, and the opening of a listing description is usually the most descriptive part.
+`buildListingText()` combines the handbook's structured fields (type, city, beds, baths, sqft, year built, price) with the descriptive ones (`ArchitecturalStyle`, `View`, private pool, `AssociationAmenities`, `SubdivisionName`), then appends `L_Remarks`. Remarks are cleaned of HTML and entities and capped at 1,000 characters, cut at a sentence boundary when possible; the average is about 1,300. The cap keeps the full index around 15M tokens, and the opening of a listing description is usually the most descriptive part.
 
 ### Storage
 
@@ -339,7 +339,7 @@ Pure semantic search ignores hard limits: a "$500K" in the query only nudges the
 - **Resumable:** every batch is upserted as soon as it returns, and Ctrl-C finishes the current batch first. Re-running skips listings whose text hash, model and dims are unchanged.
 - **Flags:** `--dry-run` (counts, time estimate, sample text), `--city` (repeatable), `--limit`, `--max-chars`, `--force`.
 
-At the free-tier budget the full ~55K listings takes many hours, so the practical order is: a few cities first for development and demos, then the full run overnight.
+The binding free-tier limit is requests per day, not tokens per minute: Gemini Embedding 2 allows 1,000 requests per day, and each listing in a batch call counts as one request (indexing the ~750 Week 8 chunks showed up as 769/1,000 for that day). The full ~55K listings would therefore take about 55 days on the free tier, or hours on a paid tier. The practical order is to embed the cities used in development and demos first (a few days), and the rest only if needed; search only considers embedded listings, so a partial index works. The dry run's time estimate covers the per-minute limit only.
 
 ### Routing
 

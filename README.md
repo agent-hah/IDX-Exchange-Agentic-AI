@@ -16,9 +16,9 @@ An OpenClaw-based multi-agent assistant that answers real estate questions over 
 | 5 | Market statistics agent | Done |
 | 6 | Embeddings & semantic search | Done |
 | — | OpenClaw integration (tool plugin) | Done: the agents answer over WhatsApp |
-| 7 | Recommendation engine | Done ([proof](#week-7-on-whatsapp)) |
-| 8 | RAG knowledge assistant | Done ([proof](#week-8-on-whatsapp)) |
-| 9 | Multi-agent orchestration | Done ([proof](#week-9-on-whatsapp)) |
+| 7 | Recommendation engine | Done ([proof](#week-7-recommendation-engine)) |
+| 8 | RAG knowledge assistant | Done ([proof](#week-8-rag-knowledge-assistant)) |
+| 9 | Multi-agent orchestration | Done ([proof](#week-9-multi-agent-orchestration)) |
 | 10–12 | WhatsApp layer, email, capstone | Upcoming |
 
 See [architecture_documentation.md](architecture_documentation.md) for how the pieces fit together and a file-by-file code map.
@@ -164,15 +164,25 @@ After editing agent code, reload the plugin with `openclaw plugins reload idx-ex
 
 ### 7. Build the listing embeddings (Week 6)
 
-Semantic search needs every active listing embedded once. The indexer saves each batch as it goes, so it's safe to stop and re-run.
+Semantic search, and the description part of recommendations, only cover listings that have been embedded. The indexer saves each batch as it goes, so it's safe to stop and re-run.
 
 ```bash
-npm run embed:listings -- --dry-run                               # counts + time estimate, no API calls
-npm run embed:listings -- --city Pasadena --city Irvine --city "San Diego"   # a few cities first (minutes)
-npm run embed:listings                                            # everything (free tier: overnight)
+npm run embed:listings -- --dry-run                               # counts + token estimate, no API calls
+npm run embed:listings -- --city Irvine --city Pasadena           # the cities you'll demo first
+npm run embed:listings                                            # everything (see the daily limit below)
 ```
 
-On the Gemini free tier, the full ~55K listings takes many hours because of the tokens-per-minute limit. If it hits the daily quota, it stops cleanly; run it again later and it picks up where it left off.
+**The free tier allows 1,000 embeddings per day** (Gemini Embedding 2: 1,000 requests per day, and each listing counts as one request even inside a batch call). Embedding all ~55K active listings would take about 55 days, so embed the cities you need: a few thousand listings is a few days. When the daily quota runs out, the indexer stops cleanly; run the same command the next day and it picks up where it left off. The dry run's time estimate only accounts for the per-minute token limit, not the daily one. On a paid tier the full set takes hours. Check how far a city has got:
+
+```sql
+SELECT r.L_City, COUNT(*) AS active, COUNT(e.L_ListingID) AS embedded
+FROM rets_property r
+LEFT JOIN listing_embeddings e ON e.L_ListingID = r.L_ListingID
+WHERE r.L_Status = 'Active' AND r.L_City IN ('Irvine', 'Pasadena')
+GROUP BY r.L_City;
+```
+
+The Week 8 knowledge index (~750 chunks) uses the same daily quota, so don't run both on the same day.
 
 ### 8. Build the knowledge index (Week 8)
 
@@ -201,24 +211,6 @@ npm run typecheck
 
 Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"* For Week 9, send a mixed request: *"Find me affordable homes in Pasadena and tell me whether prices are rising."*
 
-#### Week 7 on WhatsApp
-
-A fresh chat (`/new`), a search, then *"more like #2"*: five similar active listings, each with a match score and a sold-comps check. (Taken before the `[Chief of Staff]` reply prefix was turned off.)
-
-<img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: a search for 3-bedroom homes in Irvine under $1.5M, then 'more like #2' returns five similar listings with match scores and comp checks" width="420">
-
-#### Week 8 on WhatsApp
-
-The handbook's three RAG questions, answered from the indexed documents with a source line. The column list (46 columns) comes from the live MySQL schema, not the handbook.
-
-<img src="docs/images/week8-whatsapp-knowledge.png" alt="WhatsApp: 'What does DOM mean?', 'What are the columns in california_sold?' and 'What is a list-to-close ratio?' answered from the knowledge base, with sources" width="640">
-
-#### Week 9 on WhatsApp
-
-The handbook's mixed request in one message: the orchestrator ran property search and market stats in parallel. The market part answered for Pasadena (the city named in the search part), and the search part asked for a budget, since "affordable" isn't a number. The follow-ups ("Under $1.3M", "3 bedrooms") then continued the search conversation.
-
-<img src="docs/images/week9-whatsapp-orchestrator.png" alt="WhatsApp: 'Find my affordable homes in Pasadena and tell me whether prices are rising' returns a Pasadena market snapshot and a budget question; then 'Under $1.3M' and '3 bedrooms' return Pasadena listings" width="640">
-
 ---
 
 ## Commands
@@ -241,13 +233,21 @@ Tests use Node's built-in runner (`node:test`); run one file with `node --test t
 
 ## What each week added
 
-**Week 2: Natural-language property search.** `src/agents/propertySearch/parser.ts` parses free text like *"3-bedroom condos in Irvine under $1.5M with a pool"* into structured filters (city, max price, beds, baths, sqft, type or several types, pool, view). Type words match whole words only, so "Oakland" isn't read as land.
+### Week 2: Natural-language property search
 
-**Week 3: MLS database integration.** `src/db/connection.ts` (mysql2 connection pool) and `src/agents/propertySearch/queries.ts` turn those filters into parameterized SQL over `rets_property`, with pagination, plus a sold-comps query over `california_sold`.
+`src/agents/propertySearch/parser.ts` parses free text like *"3-bedroom condos in Irvine under $1.5M with a pool"* into structured filters (city, max price, beds, baths, sqft, type or several types, pool, view). Type words match whole words only, so "Oakland" isn't read as land.
 
-**Week 4: Conversational property search.** `src/memory/session.ts` keeps per-user state. `src/agents/propertySearch/agent.ts` merges each new message into it, asks follow-ups (city → budget → bedrooms) until it has enough to search, then returns formatted property cards.
+### Week 3: MLS database integration
 
-**Week 5: Market statistics agent.** `marketStatsAgent` answers questions like *"Is now a good time to buy in San Diego?"* from `california_sold`. For a city, ZIP or property type it reports:
+`src/db/connection.ts` (mysql2 connection pool) and `src/agents/propertySearch/queries.ts` turn those filters into parameterized SQL over `rets_property`, with pagination, plus a sold-comps query over `california_sold`.
+
+### Week 4: Conversational property search
+
+`src/memory/session.ts` keeps per-user state. `src/agents/propertySearch/agent.ts` merges each new message into it, asks follow-ups (city → budget → bedrooms) until it has enough to search, then returns formatted property cards.
+
+### Week 5: Market statistics agent
+
+`marketStatsAgent` answers questions like *"Is now a good time to buy in San Diego?"* from `california_sold`. For a city, ZIP or property type it reports:
 - median and average close price, and price per sq ft
 - days on market
 - list-to-close ratio and % sold at or above list
@@ -258,30 +258,50 @@ Tests use Node's built-in runner (`node:test`); run one file with `node --test t
 
 Questions without a location get a statewide leaderboard of the busiest cities. See the Week 5 section of the architecture doc for details.
 
-**Week 6: Embeddings & semantic search.** `semanticSearchAgent` handles descriptive queries like *"charming craftsman with mountain views and character"*.
+### Week 6: Embeddings & semantic search
+
+`semanticSearchAgent` handles descriptive queries like *"charming craftsman with mountain views and character"*.
 - **Indexing (once):** each active listing's details and remarks are embedded with Gemini (`gemini-embedding-2`, 768 dimensions) and stored in a new `listing_embeddings` table.
 - **Search:** the query is embedded with one API call, compared against every stored vector in memory (cosine similarity), and the top 5 active listings come back.
 - **Hybrid filters:** limits the Week 2 parser finds (city, max price, beds, baths, sqft, type) narrow the candidates first.
 - **Session:** results are saved to `lastResults` for the Week 7 recommendation engine.
 
-**Week 7: Recommendation engine.** `recommendationAgent` answers *"more like #2"* or *"similar to 59 Fox Hollow"*.
+### Week 7: Recommendation engine
+
+`recommendationAgent` answers *"more like #2"* or *"similar to 59 Fox Hollow"*.
 - **Which listing:** `#2`, "the second one" or "the last one" refer to the last list shown (search, semantic search, or earlier recommendations); an address works too.
 - **Candidates:** active listings within $300K of its price, same city first, widening to other cities if there are fewer than 5.
 - **Score (0–100):** structured match up to 60 (price 20, same bedrooms 15, same city 15, size 10) plus description similarity up to 40, from the Week 6 embeddings. A listing that isn't embedded yet is scored on the 60 structured points only.
 - **Comps check:** each of the top 5 is compared with residential sales in the same city within ±20% of its size over the data's last 6 months: comp price = average $/sqft × its sqft, then "below / in line with / above comps".
 - **Session:** the recommendations become the new `lastResults`, so *"more like #3"* chains.
 
-**Week 8: RAG knowledge assistant.** `knowledgeAgent` answers concept and data questions like *"What does DOM mean?"* or *"What columns are in california_sold?"* from indexed documents instead of the model's memory.
+**On WhatsApp:** A fresh chat (`/new`), a search, then *"more like #2"*: five similar active listings, each with a match score and a sold-comps check. (Taken before the `[Chief of Staff]` reply prefix was turned off.)
+
+<img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: a search for 3-bedroom homes in Irvine under $1.5M, then 'more like #2' returns five similar listings with match scores and comp checks" width="420">
+
+### Week 8: RAG knowledge assistant
+
+`knowledgeAgent` answers concept and data questions like *"What does DOM mean?"* or *"What columns are in california_sold?"* from indexed documents instead of the model's memory.
 - **Sources:** a real estate glossary (written for this project in place of the Real Estate Data Analyst Primer, which isn't publicly available), the handbook's schema reference (for IDX legacy fields like `LM_Int2_3`), Trestle's RESO field definitions, the live MySQL column list, and the Week 5 market summaries.
 - **Indexing (once):** documents are split at their headings, packed into ~600-character chunks with ~100 characters of overlap (whole lines, table headers repeated), embedded with Gemini and stored in `knowledge_chunks`.
 - **Retrieval:** the question is embedded, scored against every chunk (cosine similarity plus a small boost for exact terms like `DOM` or `california_sold`), and the top 4 *sections* come back whole, so a table isn't cut off.
 - **Answer:** OpenClaw's model writes the reply from those passages only, with a "Source:" line. The handbook's separate LLM call isn't needed, because OpenClaw's model already is one.
 
-**Week 9: Multi-agent orchestration.** `orchestrate()` (`src/orchestrator/`) is the single entry point for every message, and replaces the old keyword router.
+**On WhatsApp:** The handbook's three RAG questions, answered from the indexed documents with a source line. The column list (46 columns) comes from the live MySQL schema, not the handbook.
+
+<img src="docs/images/week8-whatsapp-knowledge.png" alt="WhatsApp: 'What does DOM mean?', 'What are the columns in california_sold?' and 'What is a list-to-close ratio?' answered from the knowledge base, with sources" width="640">
+
+### Week 9: Multi-agent orchestration
+
+`orchestrate()` (`src/orchestrator/`) is the single entry point for every message, and replaces the old keyword router.
 - **Plan:** the message is split into clauses (at sentence breaks, and at "and / also / then" before a new request), and each clause is classified with the agents' own detectors. *"Find me affordable homes in Pasadena and tell me whether prices are rising"* → property search + market stats. A clause with no signal of its own ("What about condos?", "Thanks!") continues the request before it.
 - **Run:** the agents run in parallel (`Promise.allSettled`, up to 3). The city named in the message is passed to any part that doesn't name its own, so "tell me whether prices are rising" knows it's Pasadena. One agent failing doesn't sink the others.
 - **Merge:** one reply with a labeled section per agent (`intent: "mixed"`). A message that needs only one agent gets that agent's reply unchanged.
 - **In OpenClaw:** the `idx_assistant` tool calls the orchestrator with the user's whole message. The five specialist tools stay, for single requests where the model can fill in structured details (budget, bedrooms, ZIP, result number).
+
+**On WhatsApp:** The handbook's mixed request in one message: the orchestrator ran property search and market stats in parallel. The market part answered for Pasadena (the city named in the search part), and the search part asked for a budget, since "affordable" isn't a number. The follow-ups ("Under $1.3M", "3 bedrooms") then continued the search conversation.
+
+<img src="docs/images/week9-whatsapp-orchestrator.png" alt="WhatsApp: 'Find my affordable homes in Pasadena and tell me whether prices are rising' returns a Pasadena market snapshot and a budget question; then 'Under $1.3M' and '3 bedrooms' return Pasadena listings" width="640">
 
 ---
 
@@ -390,4 +410,4 @@ The handbook describes `california_sold` as covering 2021–2025. The copy used 
 - **Knowledge questions say "the knowledge base isn't indexed yet"**: run `npm run index:knowledge` (see setup step 8).
 - **WhatsApp stops replying, and `openclaw channels status` shows `ENOTFOUND web.whatsapp.com` … stopped**: the network dropped (e.g. sleep or a Wi-Fi change) and the channel didn't reconnect. Run `openclaw gateway restart`. If it keeps failing, check `nslookup web.whatsapp.com`; some networks block WhatsApp.
 - **WhatsApp replies with a Gemini `429 … RESOURCE_EXHAUSTED` error**: the chat model's tokens-per-minute limit was hit. Every model call resends OpenClaw's prompt and tool definitions (about 14K tokens), and one message takes at least two calls, so retries and resent messages add up fast. Wait a minute and send the message once. The Gemma fallback can't help here: its 16K tokens-per-minute limit barely fits one call.
-- **`Gemini embeddings 429` repeating, or the indexer stops with "daily embedding quota reached"**: that's the free-tier limit. Leave it and re-run later, or lower `EMBED_TPM` in `.env` if 429s are frequent.
+- **`Gemini embeddings 429` repeating, or the indexer stops with "daily embedding quota reached"**: that's the free-tier limit (1,000 embeddings per day). Re-run the next day; it resumes where it stopped. Lower `EMBED_TPM` in `.env` if per-minute 429s are frequent.
