@@ -99,14 +99,14 @@ src/index.ts  route(text, userId) ──► orchestrate()                      (
 planTasks(): split into clauses, classify each (first match wins)
       │
       ├── isKnowledgeQuestion?      ──► knowledgeAgent()        (Week 8)
-      │                                  └── Gemini (question embedding), knowledge_chunks
+      │                                  └── question embedding (Ollama/Gemini), knowledge_chunks
       ├── isMarketQuestion?         ──► marketStatsAgent()      (Week 5)
       │                                  └── california_sold, rets_property (inventory)
       ├── isRecommendationQuery?    ──► recommendationAgent()   (Week 7)
       │                                  └── session lastResults, rets_property,
       │                                      listing_embeddings, california_sold (comps)
       ├── search + isSemanticQuery? ──► semanticSearchAgent()   (Week 6)
-      │                                  └── Gemini (query embedding), listing_embeddings, rets_property
+      │                                  └── query embedding (Ollama/Gemini), listing_embeddings, rets_property
       └── search criteria           ──► propertySearchAgent()   (Weeks 2–4)
                                          └── rets_property
       │
@@ -150,7 +150,9 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | `src/agents/semanticSearch/intent.ts` | 6 | `isSemanticQuery()` |
 | `src/agents/semanticSearch/search.ts` | 6 | `semanticSearch()`, `candidateIds()`, reusable `rankBySimilarity()`, `fetchListings()` |
 | `src/agents/semanticSearch/agent.ts` | 6 | `semanticSearchAgent()`: cards + session results |
-| `src/embeddings/gemini.ts` | 6 | Gemini `batchEmbedContents` client: task prefixes, rate limiting, 429 retries, daily-quota stop |
+| `src/embeddings/client.ts` | 6 | The embedding API the agents use: `embedBatch()`, `embedQuery()`, task prefixes, normalization; picks the provider from `EMBED_PROVIDER` |
+| `src/embeddings/gemini.ts` | 6 | Gemini `batchEmbedContents` client: rate limiting, 429 retries, daily-quota stop |
+| `src/embeddings/ollama.ts` | 6 | Local embeddings through Ollama's `/api/embed` (EmbeddingGemma 2) |
 | `src/embeddings/listingText.ts` | 6 | `buildListingText()`; `textHash()` for change detection |
 | `src/embeddings/store.ts` | 6 | `listing_embeddings` table, upserts, in-memory `VectorIndex` |
 | `src/embeddings/vectorMath.ts` | 6 | normalize, dot product, float32 ⇄ BLOB, top-k |
@@ -281,10 +283,10 @@ INDEXING (once, offline)                          SEARCH (every query)
 rets_property (Active)                            "charming craftsman with mountain views"
    │ buildListingText()                               │ parsePropertyQuery() → hard filters
    ▼                                                  │   (city, max price, beds, baths, sqft, type)
-"Single Family Residence in Pasadena, CA.             │ embedQuery() ── 1 Gemini call
+"Single Family Residence in Pasadena, CA.             │ embedQuery() ── 1 embedding call
  3 beds, 2 baths, 1850 sq ft, built 1924.             ▼
  Price $1,495,000. Style: Craftsman. ..."         query vector (768-d, normalized)
-   │ embedBatch() ── Gemini batchEmbedContents        │ candidateIds() ── SQL over rets_property
+   │ embedBatch() ── Ollama or Gemini                 │ candidateIds() ── SQL over rets_property
    ▼                                                  ▼
 listing_embeddings (MySQL BLOBs)  ── load ──►     in-memory VectorIndex ── dot products ── top 5
                                                       │ fetchListings()
@@ -301,12 +303,12 @@ listing_embeddings (MySQL BLOBs)  ── load ──►     in-memory VectorInde
 
 | Setting | Value | Why |
 |---|---|---|
-| Model | `gemini-embedding-2` | The project already uses a Gemini key; this is Google's current embedding model |
+| Model | `embeddinggemma-2:270m` via Ollama (default in this setup), or `gemini-embedding-2` | See [Embedding providers](#embedding-providers-gemini-api-vs-local-embeddinggemma) below |
 | Dimensions | 768 | One of Google's recommended sizes; 4× smaller than the 3072 default, with little quality loss |
-| Task format | documents `title: <type in city> \| text: <listing>`; queries `task: search result \| query: <text>` | `gemini-embedding-2` takes the task as a text prefix instead of a `task_type` field |
+| Task format | documents `title: <type in city> \| text: <listing>`; queries `task: search result \| query: <text>` | Both models take the task as a text prefix instead of a `task_type` field |
 | Normalization | Every vector is L2-normalized | Cosine similarity becomes a plain dot product |
 
-All of these are configurable in `.env` (`GEMINI_EMBED_MODEL`, `EMBED_DIMS`). Vectors are tagged with model and dims, so switching either re-embeds automatically instead of mixing incompatible vectors.
+All of these are configurable in `.env` (`EMBED_PROVIDER`, `OLLAMA_EMBED_MODEL`, `GEMINI_EMBED_MODEL`, `EMBED_DIMS`). Vectors are tagged with model and dims, and search only loads the current model's vectors, so switching never mixes incompatible vectors.
 
 ### What gets embedded
 
@@ -318,8 +320,8 @@ MySQL 8.4 has no vector column type, so `listing_embeddings` stores each vector 
 
 | Column | Notes |
 |---|---|
-| `L_ListingID` | Primary key; copies `rets_property.L_ListingID`'s exact type and collation, so joins never fail |
-| `model`, `dims` | Which embedding space the vector belongs to |
+| `L_ListingID` | Copies `rets_property.L_ListingID`'s exact type and collation, so joins never fail |
+| `model`, `dims` | Which embedding space the vector belongs to. The primary key is `(L_ListingID, model, dims)`, so one listing can have a Gemini vector and a Gemma vector side by side |
 | `text_hash` | SHA-1 of the embedded text; unchanged listings are skipped on re-runs |
 | `embedding` | 768 × 4 bytes ≈ 3 KB |
 
@@ -333,13 +335,44 @@ Pure semantic search ignores hard limits: a "$500K" in the query only nudges the
 
 ### Indexer (`npm run embed:listings`)
 
-- **Free tier pacing:** a sliding-window limiter keeps requests under `EMBED_TPM` tokens and `EMBED_RPM` requests per minute (defaults 25,000 and 90, below the free-tier limits). Batches are sized to half the per-minute token budget, at most 100 listings each.
-- **429 errors:** retried after the delay Gemini suggests (`RetryInfo`), otherwise with exponential backoff.
-- **Daily quota:** raises `DailyQuotaError`, and the run stops cleanly.
-- **Resumable:** every batch is upserted as soon as it returns, and Ctrl-C finishes the current batch first. Re-running skips listings whose text hash, model and dims are unchanged.
-- **Flags:** `--dry-run` (counts, time estimate, sample text), `--city` (repeatable), `--limit`, `--max-chars`, `--force`.
+- **Resumable:** every batch is upserted as soon as it returns, and Ctrl-C finishes the current batch first. Re-running skips listings whose text hash is unchanged for the current model and dims.
+- **Gemini pacing:** a sliding-window limiter keeps requests under `EMBED_TPM` tokens and `EMBED_RPM` requests per minute (defaults 25,000 and 90). Batches are sized to half the per-minute token budget, at most 100 listings each. 429s are retried after the delay Gemini suggests (`RetryInfo`), otherwise with exponential backoff; the daily quota raises `DailyQuotaError` and the run stops cleanly.
+- **Ollama:** no limiter; batches of 64.
+- **Flags:** `--dry-run` (counts, estimate, sample text), `--city` (repeatable), `--limit`, `--max-chars`, `--force`.
 
-The binding free-tier limit is requests per day, not tokens per minute: Gemini Embedding 2 allows 1,000 requests per day, and each listing in a batch call counts as one request (indexing the ~750 Week 8 chunks showed up as 769/1,000 for that day). The full ~55K listings would therefore take about 55 days on the free tier, or hours on a paid tier. The practical order is to embed the cities used in development and demos first (a few days), and the rest only if needed; search only considers embedded listings, so a partial index works. The dry run's time estimate covers the per-minute limit only.
+### Embedding providers: Gemini API vs. local EmbeddingGemma
+
+The binding Gemini free-tier limit turned out to be requests per day, not tokens per minute: Gemini Embedding 2 allows 1,000 requests per day, and each listing inside a batch call counts as one (indexing the ~750 Week 8 chunks showed up as 769/1,000 for that day). The full ~55K listings would have taken about 55 days, or a paid key.
+
+So `src/embeddings/client.ts` puts both providers behind one API, chosen by `EMBED_PROVIDER`:
+
+| | `gemini` | `ollama` |
+|---|---|---|
+| Model | `gemini-embedding-2` (API) | `embeddinggemma-2:270m` (Google's open model, Apache 2.0), local |
+| Limits | ~1,000 embeddings/day on the free tier | none |
+| Full index (55,209 listings) | ~55 days | **~25 minutes** (Apple Silicon Mac) |
+| Question lookup | ~200–400 ms (network) | ~20 ms |
+| Must be running | — | Ollama, whenever the agents embed a question |
+
+Both models use the same task-prefix format (`title: … | text: …`, `task: … | query: …`) and are Matryoshka-trained, so the client truncates to `EMBED_DIMS` (768) and re-normalizes either way. Implementation notes:
+
+- **Separate embedding spaces.** A Gemini vector and a Gemma vector can't be compared, so the question and the listings must come from the same model. Every stored vector records `model` and `dims`; both tables' primary keys include them (`(L_ListingID, model, dims)`, `(chunk_id, model, dims)`), so both sets coexist and switching back needs no re-embedding. The first indexer run after the change migrates older one-column keys automatically.
+- **Read at call time.** The provider and model are read from `config` on every call, not once at import. OpenClaw loads the project `.env` after importing the plugin, so an import-time constant would have kept using Gemini after the switch.
+- **Clear failures.** If Ollama isn't running, semantic search and knowledge questions return `not_ready` with "open the Ollama app or run `ollama serve`"; a missing model names the `ollama pull` command.
+
+**Comparison on the project's own tests** (Gemini numbers from before the switch, when only 1,156 listings were embedded with Gemini; Gemma had all 55,209):
+
+| Test | Gemini | EmbeddingGemma 2 |
+|---|---|---|
+| RAG "What does DOM mean?" (top score, gap to #2) | 0.909 (0.13) | 0.934 (0.12) |
+| RAG "What is a list-to-close ratio?" | 0.987 (0.20) | 0.969 (0.13) |
+| RAG "What is LM_Int2_3?" | 0.647 | 0.712 |
+| Semantic "charming craftsman with mountain views" | 2 of top 3 described as craftsman | top 5 are mountain homes, none says craftsman |
+| Semantic "cozy beach cottage close to the ocean" | 2 of 5 coastal cottages | all 5 coastal, 3 literally "beach/coastal cottage" |
+| Semantic "modern home, open floor plan, big backyard" | modern homes, few mention a yard | open-concept homes with "giant backyard" |
+| Recommendations for 15 Brookfield, Irvine (match scores) | 60, 52, 52, 45, 45 (Irvine not embedded) | 97, 88, 88, 83, 83 |
+
+Every RAG question retrieved the right section first with both models. Gemini weighs a specific style word ("craftsman") more; EmbeddingGemma did as well or better on the other queries, though part of that is coverage (it searched 48× more listings). Given the free, complete index, the project uses EmbeddingGemma by default.
 
 ### Routing
 
@@ -362,6 +395,7 @@ Phrases like "similar to" or "vibe", and a `semantic:` prefix, force semantic se
   - hard filters respected (Pasadena, ≤ $2M)
   - re-embedding a stored listing reproduces its vector, and that listing finds itself in the top 3
   - routing across all three agents
+- `npm test` (`test/unit/embeddings.test.ts`) covers the provider switch without Ollama or a key, using a fake Ollama server: provider and model settings (read per call, so a later `.env` applies), task prefixes for both models, one `/api/embed` request per batch with prefixed inputs, truncation to 768 dims and re-normalization, "Ollama isn't reachable" and "model not pulled" errors, a wrong vector count, and the Gemini request format.
 - Before release, the indexer and search were also run against SQLite with a mock Gemini endpoint. That covered the request format, 429 retry, daily-quota stop, resume, skipping unchanged listings, `--force`, and filter handling.
 
 ---
@@ -460,12 +494,12 @@ Indexing (npm run index:knowledge)
   documents ─► splitSections()  one section per heading, with its heading path
             ─► packLines()      ~600-char chunks, ~100-char overlap, whole lines,
                                 table header repeated in every table chunk
-            ─► Gemini embedding ("title: <heading path> | text: <chunk>")
+            ─► embedding ("title: <heading path> | text: <chunk>"), same model as the listings
             ─► knowledge_chunks (chunk text, full section text, source, vector)
                only new/changed chunks are embedded (text hash); removed ones are deleted
 
 Answering ("What does DOM mean?")
-  question ─► Gemini embedding ("task: question answering | query: …")
+  question ─► embedding ("task: question answering | query: …")
            ─► cosine vs every chunk + keywordBoost()
            ─► best chunk per section → top 4 sections (≤ 9,000 chars)
            ─► idx_knowledge result: passages + sources + "answer only from these"
@@ -477,14 +511,14 @@ Answering ("What does DOM mean?")
 - **Chunk by headings, not by character count.** The handbook's chunker cuts every 600 characters, which can split a definition or a table row. Splitting at headings first makes each glossary term and each Trestle field its own section; packing whole lines keeps table rows intact.
 - **Return whole sections ("small-to-big").** Small chunks match precisely, but the model gets the chunk's full section. The `california_sold` column table spans four chunks; a top-4 search over chunks alone could return a partial column list. Each chunk stores its section's text (up to 4,000 characters), and results are grouped by section.
 - **Exact-term boost.** Embeddings capture meaning but handle rare identifiers poorly: `LM_Int2_3` means nothing to the model. A chunk gets +0.15 when the question contains its topic (its last heading) or an identifier/acronym in its heading, +0.05 when the term is only in its text, capped at +0.3, so it can lift a chunk but not beat a much better meaning match.
-- **Question-answering embeddings.** Questions use Gemini's question-answering task prefix (added to `embeddings/gemini.ts`), documents use the title + text format with the heading path as the title.
+- **Question-answering embeddings.** Questions use the question-answering task prefix (`embeddings/client.ts`), documents use the title + text format with the heading path as the title. Both embedding models support these prefixes.
 - **No second LLM call.** The handbook's `rag_answer()` sends the context to a separate chat model. In OpenClaw the tool's caller already is an LLM, so the tool returns the passages with knowledge-specific guidance: answer only from them, cite the source, and say the knowledge base doesn't cover it otherwise. That saves a model call per question (and free-tier quota).
 - **Routing.** "What does DOM mean?" contains market words the Week 5 parser matches, so the router (since Week 9, `classify()`) checks `isKnowledgeQuestion()` first. A definition-style question that names a place ("What is a good time to buy in San Diego?") still goes to market stats. In OpenClaw, the skill draws the line: concepts → `idx_knowledge`, a place's numbers → `idx_market_stats`.
 - **Small index, kept in memory.** About 750 chunks. They're loaded once and reloaded only when a cheap `COUNT(*)`/`MAX(updated_at)` check shows the indexer changed the table.
 
 ### Results
 
-`npm run test:rag` on real Gemini embeddings (top score and runner-up):
+`npm run test:rag` on real Gemini embeddings (top score and runner-up). After the switch to local EmbeddingGemma, the same questions retrieved the same top sections (see [Section 7](#7-week-6-embeddings--semantic-search) for both sets of scores).
 
 | Question | Top section | Score | Next |
 |---|---|---|---|
@@ -505,12 +539,13 @@ The three handbook questions over WhatsApp. Answers are short, grounded in the p
 ### Testing
 
 - `npm test` (`test/unit/knowledge.test.ts`): the handbook chunker's sizes and overlap; heading paths; whole table rows and repeated headers; every `california_sold` column present in each of its chunks' section text; frontmatter; the repo's documents load (raw downloads skipped); exact-term extraction and boost; knowledge-question detection (definitions and schema yes, place-specific market questions and searches no); source formatting.
-- `npm run test:rag` (`test/integration/knowledge.test.ts`), against MySQL + Gemini: the three handbook questions retrieve the right sections, a legacy field name is explained, results are sorted and cite sources, and the router separates definitions from market questions.
+- `npm run test:rag` (`test/integration/knowledge.test.ts`), against MySQL + the embedding provider: the three handbook questions retrieve the right sections, a legacy field name is explained, results are sorted and cite sources, and the router separates definitions from market questions.
 
 ### Operational note: Gemini rate limits
 
-The first WhatsApp test failed with `429 RESOURCE_EXHAUSTED` from `gemini-3.5-flash-lite`: its 250K tokens-per-minute free-tier limit was exceeded. Every model call resends OpenClaw's system prompt, the skill and all tool definitions (about 14K tokens per call, judging by the fallback's usage), and a message takes at least two calls (choose a tool, then answer), so retries and resent messages add up quickly. The Gemma 4 31B fallback has a 16K tokens-per-minute limit, which barely fits one call. Waiting a minute and sending the message once worked. The knowledge tool itself only adds one embedding call per question, on a separate quota.
+The first WhatsApp test failed with `429 RESOURCE_EXHAUSTED` from `gemini-3.5-flash-lite`: its 250K tokens-per-minute free-tier limit was exceeded. Every model call resends OpenClaw's system prompt, the skill and all tool definitions (about 14K tokens per call, judging by the fallback's usage), and a message takes at least two calls (choose a tool, then answer), so retries and resent messages add up quickly. The Gemma 4 31B fallback has a 16K tokens-per-minute limit, which barely fits one call. Waiting a minute and sending the message once worked. The knowledge tool itself only adds one embedding call per question, on a separate quota (and none at all once embeddings moved to local Ollama).
 
+**Root cause, found later (Dec 12).** The repeated 429s weren't from normal traffic. `/context detail` showed a WhatsApp turn is about 14K tokens, yet AI Studio showed a single Flash Lite request of ~247K tokens. `openclaw sessions list` and the gateway log traced it to `agent:coordinator:main`, the old shared session from before `dmScope per-channel-peer` (281K tokens, 5,187 messages). On every gateway restart, OpenClaw's restart recovery tried to resume it, needed a 383K-token prompt, and first asked Flash Lite to summarize the history. That ~247K-token request used up the minute's quota and could never fully succeed under the 250K-tokens-per-minute free limit. The `heartbeat-coordinator` job also ran a full turn on the same session every 30 minutes. Resetting the main session from the dashboard (Home → `/reset`, which keeps the history stored but out of the prompt) took it to 0 tokens, and the heartbeat was turned off (`agents.defaults.heartbeat.every: "0m"`). After that, WhatsApp messages went through normally.
 ---
 
 ## 10. Week 9: Multi-Agent Orchestration
@@ -586,7 +621,7 @@ WhatsApp ──► OpenClaw Gateway (channel + session) ──► OpenClaw agent
                                                          ▼
                               orchestrate() (idx_assistant) or one agent directly:
                               propertySearchAgent / marketStatsAgent / semanticSearchAgent / recommendationAgent / knowledgeAgent
-                                                         │ MySQL (+ Gemini for semantic search)
+                                                         │ MySQL (+ Ollama/Gemini embeddings)
                                                          ▼
                               "status: … / guidance / --- / reply"  ──► LLM writes the answer ──► WhatsApp
 ```

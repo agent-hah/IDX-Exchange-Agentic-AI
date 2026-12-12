@@ -4,7 +4,10 @@
  *   node src/scripts/buildListingEmbeddings.ts --dry-run             # counts + time estimate, no API calls
  *   node src/scripts/buildListingEmbeddings.ts --city Pasadena --city Irvine
  *   node src/scripts/buildListingEmbeddings.ts --limit 500
- *   node src/scripts/buildListingEmbeddings.ts                       # everything (free tier: overnight)
+ *   node src/scripts/buildListingEmbeddings.ts                       # everything
+ *
+ * Provider (EMBED_PROVIDER in .env): gemini's free tier embeds ~1,000 listings
+ * per day; ollama (EmbeddingGemma 2, local) has no quota.
  *
  * Options:
  *   --city <name>      only listings in this city (repeatable)
@@ -20,11 +23,13 @@ import { config } from "../config.ts";
 import { closeConnection, query } from "../db/connection.ts";
 import {
   DailyQuotaError,
-  EMBED_DIMS,
-  EMBED_MODEL,
   embedBatch,
+  embedDims,
+  embedModel,
+  embedProvider,
   estimateTokens,
-} from "../embeddings/gemini.ts";
+  maxBatch,
+} from "../embeddings/client.ts";
 import {
   buildListingText,
   DEFAULT_MAX_REMARK_CHARS,
@@ -56,10 +61,11 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
+const LOCAL = embedProvider() === "ollama";
 const TPM = config.embeddings.tokensPerMinute;
-// Keep each request well under the per-minute token budget.
-const BATCH_TOKEN_BUDGET = Math.min(Math.floor(TPM / 2), 60_000);
-const BATCH_MAX_ITEMS = 100;
+// Gemini: keep each request well under the per-minute token budget. Ollama: no budget.
+const BATCH_TOKEN_BUDGET = LOCAL ? Infinity : Math.min(Math.floor(TPM / 2), 60_000);
+const BATCH_MAX_ITEMS = maxBatch();
 
 let stopping = false;
 process.on("SIGINT", () => {
@@ -82,9 +88,10 @@ async function fetchPage(afterId: string, pageSize: number) {
            r.AssociationAmenities, r.SubdivisionName, r.L_Remarks,
            e.text_hash AS existing_hash, e.model AS existing_model, e.dims AS existing_dims
       FROM rets_property r
-      LEFT JOIN listing_embeddings e ON e.L_ListingID = r.L_ListingID
+      LEFT JOIN listing_embeddings e
+             ON e.L_ListingID = r.L_ListingID AND e.model = ? AND e.dims = ?
      WHERE r.L_Status = 'Active' AND r.L_ListingID > ?`;
-  const params: (string | number)[] = [afterId];
+  const params: (string | number)[] = [embedModel(), embedDims(), afterId];
   if (cities.length) {
     sql += ` AND r.L_City IN (${cities.map(() => "?").join(", ")})`;
     params.push(...cities);
@@ -106,7 +113,7 @@ async function collectPending(): Promise<{ pending: Pending[]; total: number; up
       const text = buildListingText(r, maxChars);
       const hash = textHash(text);
       const current =
-        r.existing_hash === hash && r.existing_model === EMBED_MODEL && Number(r.existing_dims) === EMBED_DIMS;
+        r.existing_hash === hash && r.existing_model === embedModel() && Number(r.existing_dims) === embedDims();
       if (current && !force) {
         upToDate++;
         continue;
@@ -127,7 +134,10 @@ function fmtDuration(min: number): string {
 
 async function main() {
   await ensureEmbeddingTable();
-  console.log(`Model ${EMBED_MODEL} · ${EMBED_DIMS} dims · remarks ≤ ${maxChars} chars · budget ${TPM.toLocaleString()} tokens/min`);
+  console.log(
+    `Model ${embedModel()} (${embedProvider()}) · ${embedDims()} dims · remarks ≤ ${maxChars} chars` +
+      (LOCAL ? " · local, no rate limit" : ` · budget ${TPM.toLocaleString()} tokens/min`),
+  );
   if (cities.length) console.log(`Cities: ${cities.join(", ")}`);
 
   const { pending, total, upToDate } = await collectPending();
@@ -135,7 +145,16 @@ async function main() {
   console.log(
     `Active listings matched: ${total.toLocaleString()} · already embedded: ${upToDate.toLocaleString()} · to embed now: ${pending.length.toLocaleString()}`,
   );
-  console.log(`Estimated ${estTokens.toLocaleString()} tokens → ${fmtDuration(estTokens / TPM)} at the current rate limit`);
+  if (LOCAL) {
+    console.log(`Estimated ${estTokens.toLocaleString()} tokens · runs locally; speed depends on your machine (see the progress line)`);
+  } else {
+    const perDay = config.embeddings.requestsPerDay;
+    const days = Math.ceil(pending.length / perDay);
+    console.log(
+      `Estimated ${estTokens.toLocaleString()} tokens → ${fmtDuration(estTokens / TPM)} at the per-minute limit, ` +
+        `but the free tier allows ~${perDay.toLocaleString()} embeddings/day: ~${days} day${days === 1 ? "" : "s"}`,
+    );
+  }
   if (dryRun || pending.length === 0) {
     if (pending[0]) console.log(`\nSample embedding text:\n---\n${pending[0].text}\n---`);
     await closeConnection();
@@ -163,8 +182,8 @@ async function main() {
         "document",
       );
       await upsertEmbeddings(
-        EMBED_MODEL,
-        EMBED_DIMS,
+        embedModel(),
+        embedDims(),
         batch.map((p, k) => ({ id: p.id, textHash: p.hash, vector: vectors[k]! })),
       );
       done += batch.length;

@@ -77,12 +77,25 @@ export const config = {
     return { anchorDate: get("MARKET_ANCHOR_DATE") ?? null };
   },
   get embeddings() {
+    // "gemini" (Google API, free tier limited to ~1,000 embeddings/day) or
+    // "ollama" (EmbeddingGemma running locally, no quota).
+    const provider = (get("EMBED_PROVIDER") || "gemini").toLowerCase();
+    if (provider !== "gemini" && provider !== "ollama") {
+      throw new Error(`EMBED_PROVIDER must be "gemini" or "ollama", got "${provider}"`);
+    }
     return {
-      model: get("GEMINI_EMBED_MODEL") || "gemini-embedding-2",
+      provider: provider as "gemini" | "ollama",
+      model:
+        provider === "ollama"
+          ? get("OLLAMA_EMBED_MODEL") || "embeddinggemma-2:270m"
+          : get("GEMINI_EMBED_MODEL") || "gemini-embedding-2",
       dims: num("EMBED_DIMS", 768),
       maxRemarkChars: num("EMBED_MAX_REMARK_CHARS", 1000),
+      ollamaUrl: (get("OLLAMA_URL") || "http://127.0.0.1:11434").replace(/\/+$/, ""),
+      // Gemini free-tier pacing (ignored for Ollama).
       tokensPerMinute: num("EMBED_TPM", 25_000),
       requestsPerMinute: num("EMBED_RPM", 90),
+      requestsPerDay: num("EMBED_RPD", 1_000),
     };
   },
 };

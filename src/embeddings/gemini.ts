@@ -1,45 +1,29 @@
 import { config, requireGeminiKey } from "../config.ts";
-import { normalize } from "./vectorMath.ts";
 
 /**
- * Week 6 — Gemini embedding client (plain fetch, no SDK).
+ * Week 6 — Gemini embedding client (plain fetch, no SDK). Used when
+ * EMBED_PROVIDER=gemini (the default); client.ts is the API the rest of the
+ * code calls, and it adds the task prefixes and normalizes the vectors.
  *
- * Model: gemini-embedding-2 by default. It has no task_type parameter;
- * instead the text carries a task prefix:
- *   documents: "title: <title> | text: <content>"
- *   queries:   "task: search result | query: <content>"
- *   questions: "task: question answering | query: <content>"  (Week 8 RAG)
+ * Model: gemini-embedding-2 by default (task given as a text prefix).
  * gemini-embedding-001 is also supported (it uses taskType instead).
  *
- * The free tier is limited mostly by tokens per minute, so every request goes
- * through a sliding-window limiter, and 429s are retried using the server's
- * suggested delay. A per-day quota error is surfaced as DailyQuotaError so the
- * indexer can stop cleanly and resume later.
+ * Free tier: ~1,000 embeddings per day, plus per-minute token and request
+ * limits. Every request goes through a sliding-window limiter, 429s are
+ * retried using the server's suggested delay, and a per-day quota error is
+ * surfaced as DailyQuotaError so the indexer can stop cleanly and resume later.
  */
 
-export const EMBED_MODEL = config.embeddings.model;
-export const EMBED_DIMS = config.embeddings.dims;
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
-const MAX_BATCH = 100; // requests per batchEmbedContents call
 
 // Free-tier defaults with headroom; raise these if you're on a paid tier.
 // Read per call so a .env loaded after import still applies.
 const tpmLimit = () => config.embeddings.tokensPerMinute;
 const rpmLimit = () => config.embeddings.requestsPerMinute;
 
-export type EmbedKind = "query" | "question" | "document";
-
 export class DailyQuotaError extends Error {}
 
-/** Rough token estimate (~4 chars per token for English). */
-export const estimateTokens = (text: string) => Math.ceil(text.length / 4) + 4;
-
-function formatInput(text: string, kind: EmbedKind, title?: string): string {
-  if (!EMBED_MODEL.startsWith("gemini-embedding-2")) return text; // 001 uses taskType
-  if (kind === "query") return `task: search result | query: ${text}`;
-  if (kind === "question") return `task: question answering | query: ${text}`;
-  return `title: ${title?.trim() || "none"} | text: ${text}`;
-}
+const roughTokens = (text: string) => Math.ceil(text.length / 4) + 4;
 
 // ---------------------------------------------------------------------------
 // Sliding-window rate limiter (per process)
@@ -77,43 +61,37 @@ function isDailyQuota(body: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Public API
+// Request
 // ---------------------------------------------------------------------------
-export interface EmbedInput {
-  text: string;
-  title?: string;
-}
 
 /**
- * Embed up to 100 texts in one request. Returns L2-normalized vectors of
- * length EMBED_DIMS, in input order, plus the token count Gemini reports.
+ * Embed already-formatted texts (task prefixes added by client.ts) in one
+ * batchEmbedContents call. Returns the raw vectors and the token count.
  */
-export async function embedBatch(
-  inputs: EmbedInput[],
-  kind: EmbedKind,
-): Promise<{ vectors: Float32Array[]; tokens: number }> {
-  if (inputs.length === 0) return { vectors: [], tokens: 0 };
-  if (inputs.length > MAX_BATCH) throw new Error(`embedBatch: max ${MAX_BATCH} inputs per call`);
+export async function geminiEmbedRaw(
+  texts: string[],
+  kind: "query" | "question" | "document",
+  model: string,
+  dims: number,
+): Promise<{ values: number[][]; tokens: number }> {
   const apiKey = requireGeminiKey();
-
-  const texts = inputs.map((i) => formatInput(i.text, kind, i.title));
-  const estTokens = texts.reduce((s, t) => s + estimateTokens(t), 0);
-  const config: Record<string, unknown> = { outputDimensionality: EMBED_DIMS };
-  if (!EMBED_MODEL.startsWith("gemini-embedding-2")) {
-    config.taskType =
+  const estTokens = texts.reduce((s, t) => s + roughTokens(t), 0);
+  const embedConfig: Record<string, unknown> = { outputDimensionality: dims };
+  if (!model.startsWith("gemini-embedding-2")) {
+    embedConfig.taskType =
       kind === "query" ? "RETRIEVAL_QUERY" : kind === "question" ? "QUESTION_ANSWERING" : "RETRIEVAL_DOCUMENT";
   }
   const body = JSON.stringify({
     requests: texts.map((text) => ({
-      model: `models/${EMBED_MODEL}`,
+      model: `models/${model}`,
       content: { parts: [{ text }] },
-      embedContentConfig: config,
+      embedContentConfig: embedConfig,
     })),
   });
 
   for (let attempt = 0; ; attempt++) {
     await waitForCapacity(estTokens);
-    const res = await fetch(`${API_BASE}/models/${EMBED_MODEL}:batchEmbedContents`, {
+    const res = await fetch(`${API_BASE}/models/${model}:batchEmbedContents`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body,
@@ -121,22 +99,15 @@ export async function embedBatch(
     const json: any = await res.json().catch(() => ({}));
 
     if (res.ok) {
-      const embs: any[] = json.embeddings ?? [];
-      if (embs.length !== inputs.length) {
-        throw new Error(`Gemini returned ${embs.length} embeddings for ${inputs.length} inputs`);
-      }
-      // If the dimension setting were ignored, truncating a Matryoshka-style
-      // embedding and re-normalizing is still valid.
-      const vectors = embs.map((e) => normalize((e.values as number[]).slice(0, EMBED_DIMS)));
-      if (vectors.some((v) => v.length !== EMBED_DIMS)) {
-        throw new Error(`Expected ${EMBED_DIMS}-dim embeddings, got ${vectors[0]?.length}`);
-      }
-      return { vectors, tokens: Number(json.usageMetadata?.promptTokenCount ?? estTokens) };
+      const values = ((json.embeddings ?? []) as any[]).map((e) => e.values as number[]);
+      return { values, tokens: Number(json.usageMetadata?.promptTokenCount ?? estTokens) };
     }
 
     const retryable = res.status === 429 || res.status >= 500;
     if (res.status === 429 && isDailyQuota(json)) {
-      throw new DailyQuotaError("Gemini daily embedding quota reached. Re-run later; indexing resumes where it stopped.");
+      throw new DailyQuotaError(
+        "Gemini daily embedding quota reached (free tier: ~1,000/day). Re-run tomorrow; indexing resumes where it stopped.",
+      );
     }
     if (!retryable || attempt >= 8) {
       const msg = json?.error?.message ?? res.statusText;
@@ -146,10 +117,4 @@ export async function embedBatch(
     console.warn(`  Gemini ${res.status}; retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 1})`);
     await sleep(delay);
   }
-}
-
-/** Embed a single search query ("question" for RAG questions). */
-export async function embedQuery(text: string, kind: "query" | "question" = "query"): Promise<Float32Array> {
-  const { vectors } = await embedBatch([{ text }], kind);
-  return vectors[0]!;
 }

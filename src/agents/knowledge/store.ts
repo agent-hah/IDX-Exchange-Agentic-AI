@@ -1,4 +1,5 @@
 import { query } from "../../db/connection.ts";
+import { migratePrimaryKey } from "../../embeddings/store.ts";
 import { fromBlob, toBlob } from "../../embeddings/vectorMath.ts";
 
 /**
@@ -25,9 +26,10 @@ export async function ensureKnowledgeTable() {
       dims         SMALLINT     NOT NULL,
       embedding    MEDIUMBLOB   NOT NULL,
       updated_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (chunk_id),
+      PRIMARY KEY (chunk_id, model, dims),
       KEY idx_doc (doc_id)
     ) CHARACTER SET utf8mb4`);
+  await migratePrimaryKey("knowledge_chunks", ["chunk_id", "model", "dims"]);
 }
 
 export interface StoredChunk {
@@ -67,23 +69,29 @@ export async function upsertChunks(
      VALUES ${placeholders}
      ON DUPLICATE KEY UPDATE doc_id = VALUES(doc_id), doc_title = VALUES(doc_title), source = VALUES(source),
        heading = VALUES(heading), chunk_text = VALUES(chunk_text), section_text = VALUES(section_text),
-       text_hash = VALUES(text_hash), model = VALUES(model), dims = VALUES(dims), embedding = VALUES(embedding)`,
+       text_hash = VALUES(text_hash), embedding = VALUES(embedding)`,
     params,
   );
 }
 
-/** Remove chunks that no longer exist (deleted files, shorter documents, other models). */
+/**
+ * Remove this model's chunks that no longer exist (deleted files, shorter
+ * documents). Chunks embedded with other models are kept, so switching
+ * EMBED_PROVIDER back finds them again.
+ */
 export async function deleteChunksExcept(keepIds: string[], model: string, dims: number): Promise<number> {
-  const rows = await query<{ chunk_id: string; model: string; dims: number }>(
-    "SELECT chunk_id, model, dims FROM knowledge_chunks",
+  const rows = await query<{ chunk_id: string }>(
+    "SELECT chunk_id FROM knowledge_chunks WHERE model = ? AND dims = ?",
+    [model, dims],
   );
   const keep = new Set(keepIds);
-  const stale = rows
-    .filter((r) => !keep.has(r.chunk_id) || r.model !== model || Number(r.dims) !== dims)
-    .map((r) => r.chunk_id);
+  const stale = rows.filter((r) => !keep.has(r.chunk_id)).map((r) => r.chunk_id);
   for (let i = 0; i < stale.length; i += 200) {
     const batch = stale.slice(i, i + 200);
-    await query(`DELETE FROM knowledge_chunks WHERE chunk_id IN (${batch.map(() => "?").join(", ")})`, batch);
+    await query(
+      `DELETE FROM knowledge_chunks WHERE model = ? AND dims = ? AND chunk_id IN (${batch.map(() => "?").join(", ")})`,
+      [model, dims, ...batch],
+    );
   }
   return stale.length;
 }

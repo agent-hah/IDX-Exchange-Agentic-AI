@@ -33,6 +33,7 @@ See [architecture_documentation.md](architecture_documentation.md) for how the p
 - **Node.js 24.22.1+** (the OpenClaw submodule requires it; Node 26 also works). Project scripts run TypeScript directly with Node's built-in type stripping, so there is no build step.
 - **MySQL 8.0+**: the market-stats queries use window functions (`ROW_NUMBER() OVER ...`), which MySQL 5.7 does not have.
 - **A Gemini API key** for the LLM features
+- **[Ollama](https://ollama.com)** (recommended) to run the EmbeddingGemma 2 embedding model locally: free, no quota. The Gemini free tier can embed only ~1,000 listings a day.
 - **A phone with WhatsApp** for the channel setup
 - **The MLS dumps** `rets_property.sql` and `california_sold.sql`, provided by IDX Exchange (not in this repo)
 
@@ -99,10 +100,15 @@ EMAIL_PASSWORD=your_gmail_app_password   # a Gmail app password, not your login 
 # Optional: pin the end of market-stats windows (YYYY-MM-DD).
 # MARKET_ANCHOR_DATE=2026-09-17
 
-# Optional: Week 6 embedding settings (defaults shown).
+# Embeddings (Weeks 6–8): run EmbeddingGemma 2 locally in Ollama (recommended)…
+EMBED_PROVIDER=ollama
+# OLLAMA_EMBED_MODEL=embeddinggemma-2:270m
+# OLLAMA_URL=http://127.0.0.1:11434
+# …or use the Gemini API instead (free tier: ~1,000 embeddings/day):
+# EMBED_PROVIDER=gemini
 # GEMINI_EMBED_MODEL=gemini-embedding-2
-# EMBED_DIMS=768
-# EMBED_TPM=25000   # tokens/min budget for the indexer; raise on a paid tier
+# EMBED_TPM=25000   # Gemini tokens/min budget for the indexer; raise on a paid tier
+# EMBED_DIMS=768    # both models produce 768-dim vectors
 ```
 
 `.env` is git-ignored. Never commit it.
@@ -166,23 +172,28 @@ After editing agent code, reload the plugin with `openclaw plugins reload idx-ex
 
 Semantic search, and the description part of recommendations, only cover listings that have been embedded. The indexer saves each batch as it goes, so it's safe to stop and re-run.
 
+**Recommended: EmbeddingGemma 2 in Ollama (local, free, no quota).** All ~55K active listings take about 25 minutes on an Apple Silicon Mac.
+
 ```bash
-npm run embed:listings -- --dry-run                               # counts + token estimate, no API calls
-npm run embed:listings -- --city Irvine --city Pasadena           # the cities you'll demo first
-npm run embed:listings                                            # everything (see the daily limit below)
+brew install ollama                     # or download the app from ollama.com, then open it
+ollama pull embeddinggemma-2:270m       # ~380 MB, text-only model
+# .env: EMBED_PROVIDER=ollama
+npm run embed:listings -- --dry-run     # counts, no embedding
+caffeinate -ims npm run embed:listings  # keeps the Mac (and the MySQL drive) awake until it finishes
 ```
 
-**The free tier allows 1,000 embeddings per day** (Gemini Embedding 2: 1,000 requests per day, and each listing counts as one request even inside a batch call). Embedding all ~55K active listings would take about 55 days, so embed the cities you need: a few thousand listings is a few days. When the daily quota runs out, the indexer stops cleanly; run the same command the next day and it picks up where it left off. The dry run's time estimate only accounts for the per-minute token limit, not the daily one. On a paid tier the full set takes hours. Check how far a city has got:
+Ollama must also be running whenever you use the assistant, because every semantic search and knowledge question embeds the question. Turn on "launch at login" in the Ollama app.
+
+**Alternative: Gemini API** (`EMBED_PROVIDER=gemini`). The free tier allows about 1,000 embeddings per day, and each listing counts as one, so all ~55K listings would take about 55 days. Embed only the cities you need (`npm run embed:listings -- --city Irvine --city Pasadena`), and re-run the same command each day: it stops cleanly at the daily limit and picks up where it left off. The dry run shows the estimate in days.
+
+Vectors from different models can't be compared, so each stored vector records its model, and search only uses the current model's vectors. Both sets can be kept side by side: switching `EMBED_PROVIDER` back finds the old ones again. Check how many listings are embedded for the current model:
 
 ```sql
-SELECT r.L_City, COUNT(*) AS active, COUNT(e.L_ListingID) AS embedded
-FROM rets_property r
-LEFT JOIN listing_embeddings e ON e.L_ListingID = r.L_ListingID
-WHERE r.L_Status = 'Active' AND r.L_City IN ('Irvine', 'Pasadena')
-GROUP BY r.L_City;
+SELECT e.model, COUNT(*) AS embedded
+FROM listing_embeddings e
+JOIN rets_property r ON r.L_ListingID = e.L_ListingID AND r.L_Status = 'Active'
+GROUP BY e.model;
 ```
-
-The Week 8 knowledge index (~750 chunks) uses the same daily quota, so don't run both on the same day.
 
 ### 8. Build the knowledge index (Week 8)
 
@@ -194,18 +205,18 @@ mkdir -p knowledge/raw && curl -sSL -o knowledge/raw/trestle_property.html \
 npm run convert:trestle                  # → knowledge/generated/trestle_property_fields.md
 npm run export:market                    # → docs/market_reports/*.md (Week 5 summaries)
 npm run index:knowledge -- --dry-run     # documents and chunk counts, no API calls
-npm run index:knowledge                  # ~750 chunks, a few minutes on the free tier
+npm run index:knowledge                  # ~750 chunks: about a minute with Ollama, a few minutes with Gemini
 ```
 
-Re-run `npm run index:knowledge` after editing anything under `knowledge/` or re-exporting the market summaries; only changed chunks are re-embedded. `knowledge/raw/` and `knowledge/generated/` are git-ignored, so run these steps after cloning.
+Re-run `npm run index:knowledge` after editing anything under `knowledge/`, re-exporting the market summaries, or switching `EMBED_PROVIDER`; only changed chunks are re-embedded. `knowledge/raw/` and `knowledge/generated/` are git-ignored, so run these steps after cloning.
 
 ### 9. Check that everything works
 
 ```bash
 npm test                # unit tests: parsers, routing, vector math, formatting (no database or API key)
 npm run test:db         # Weeks 2–5, 7 and 9 against MySQL
-npm run test:semantic   # Week 6 against MySQL + Gemini (needs some embedded listings)
-npm run test:rag        # Week 8 against MySQL + Gemini (needs the knowledge index)
+npm run test:semantic   # Week 6 against MySQL + embeddings (needs some embedded listings)
+npm run test:rag        # Week 8 against MySQL + embeddings (needs the knowledge index)
 npm run typecheck
 ```
 
@@ -219,8 +230,8 @@ Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine
 |---|---|
 | `npm test` | Unit tests (`test/unit/`, no database or API key): Week 2 and Week 5 parsers, Week 6 routing, vector math and listing text, shared SQL/formatting helpers, and a guard that the embedded text hasn't changed |
 | `npm run test:db` | Integration tests against MySQL (`test/integration/`): multi-turn search, filters and the 50-row cap, market reports and SQL sanity checks, recommendations, the orchestrator's mixed requests, routing |
-| `npm run test:semantic` | Week 6 against MySQL + Gemini: semantic queries, ordering, hard filters, self-retrieval, routing |
-| `npm run test:rag` | Week 8 against MySQL + Gemini: the three handbook questions, a legacy field name, source citations, routing |
+| `npm run test:semantic` | Week 6 against MySQL + the embedding provider: semantic queries, ordering, hard filters, self-retrieval, routing |
+| `npm run test:rag` | Week 8 against MySQL + the embedding provider: the three handbook questions, a legacy field name, source citations, routing |
 | `npm run export:market` | Writes Markdown market summaries to `docs/market_reports/` (Week 8 RAG source). Pass city names to override the default list: `npm run export:market -- Irvine "San Diego"` |
 | `npm run convert:trestle` | Week 8: converts the downloaded Trestle Property field page (`knowledge/raw/trestle_property.html`) to Markdown |
 | `npm run index:knowledge` | Week 8: writes the live column list, chunks every knowledge document, embeds new/changed chunks into `knowledge_chunks`, removes stale ones. Flags: `--dry-run`, `--force`, `--no-live-schema` |
@@ -261,10 +272,18 @@ Questions without a location get a statewide leaderboard of the busiest cities. 
 ### Week 6: Embeddings & semantic search
 
 `semanticSearchAgent` handles descriptive queries like *"charming craftsman with mountain views and character"*.
-- **Indexing (once):** each active listing's details and remarks are embedded with Gemini (`gemini-embedding-2`, 768 dimensions) and stored in a new `listing_embeddings` table.
+- **Indexing (once):** each active listing's details and remarks are embedded (768 dimensions) and stored in a new `listing_embeddings` table. The model is EmbeddingGemma 2 running locally in Ollama, or Gemini's `gemini-embedding-2` (`EMBED_PROVIDER` in `.env`); see [Embedding providers](#embedding-providers-gemini-or-local-embeddinggemma).
 - **Search:** the query is embedded with one API call, compared against every stored vector in memory (cosine similarity), and the top 5 active listings come back.
 - **Hybrid filters:** limits the Week 2 parser finds (city, max price, beds, baths, sqft, type) narrow the candidates first.
 - **Session:** results are saved to `lastResults` for the Week 7 recommendation engine.
+
+#### Embedding providers: Gemini or local EmbeddingGemma
+
+Week 6 started on Gemini's embedding API, but its free tier allows only ~1,000 embeddings a day: about 55 days for all 55K listings. So the embedding client (`src/embeddings/client.ts`) can also use **EmbeddingGemma 2** (`embeddinggemma-2:270m`, Google's open embedding model) running locally in Ollama, chosen with `EMBED_PROVIDER`. Both take the same task prefixes and produce 768-dim vectors. The full index took **about 25 minutes** locally, and on the same tests EmbeddingGemma matched or beat Gemini (details in the architecture doc). Recommendation match scores for Irvine went from a maximum of 60 (no embeddings) to 83–97.
+
+**On WhatsApp:** with all 55K listings embedded, a description search draws on the whole state. The top match really is a Craftsman, and the rest are mountain-view homes.
+
+<img src="docs/images/week6-whatsapp-semantic-statewide.png" alt="WhatsApp: 'I want something like charming craftsman with mountain views' returns a Monrovia Craftsman and mountain-view homes in Boulder Creek, Ramona, Twain Harte and Wrightwood" width="640">
 
 ### Week 7: Recommendation engine
 
@@ -283,7 +302,7 @@ Questions without a location get a statewide leaderboard of the busiest cities. 
 
 `knowledgeAgent` answers concept and data questions like *"What does DOM mean?"* or *"What columns are in california_sold?"* from indexed documents instead of the model's memory.
 - **Sources:** a real estate glossary (written for this project in place of the Real Estate Data Analyst Primer, which isn't publicly available), the handbook's schema reference (for IDX legacy fields like `LM_Int2_3`), Trestle's RESO field definitions, the live MySQL column list, and the Week 5 market summaries.
-- **Indexing (once):** documents are split at their headings, packed into ~600-character chunks with ~100 characters of overlap (whole lines, table headers repeated), embedded with Gemini and stored in `knowledge_chunks`.
+- **Indexing (once):** documents are split at their headings, packed into ~600-character chunks with ~100 characters of overlap (whole lines, table headers repeated), embedded with the same model as the listings and stored in `knowledge_chunks`.
 - **Retrieval:** the question is embedded, scored against every chunk (cosine similarity plus a small boost for exact terms like `DOM` or `california_sold`), and the top 4 *sections* come back whole, so a table isn't cut off.
 - **Answer:** OpenClaw's model writes the reply from those passages only, with a "Source:" line. The handbook's separate LLM call isn't needed, because OpenClaw's model already is one.
 
@@ -344,7 +363,9 @@ src/
     connection.ts         MySQL connection pool + query() helper
     listingFilters.ts     The one place filters become SQL over rets_property
   embeddings/             Week 6 building blocks
-    gemini.ts             Gemini embedding client (rate limiting, retries)
+    client.ts             the embedding API the agents use: picks Gemini or Ollama (EMBED_PROVIDER)
+    gemini.ts             Gemini embedding client (rate limiting, retries, daily-quota stop)
+    ollama.ts             local embeddings through Ollama (EmbeddingGemma 2)
     listingText.ts        the text embedded for each listing
     store.ts              listing_embeddings table + in-memory vector index
     vectorMath.ts         normalize, dot product, BLOB encoding, top-k
@@ -359,7 +380,7 @@ knowledge/                Week 8 RAG sources: glossary.md, schema_reference.md
   raw/, generated/          downloaded / generated sources (git-ignored)
 test/
   unit/                   No database or API key needed (npm test)
-  integration/            Need MySQL, and Gemini for semantic search and RAG (npm run test:db / test:semantic / test:rag)
+  integration/            Need MySQL, plus the embedding provider for semantic search and RAG (npm run test:db / test:semantic / test:rag)
 openclaw-plugin/          OpenClaw tool plugin: exposes the agents as tools
   index.ts                register(api): idx_property_search, idx_market_stats, idx_semantic_search, idx_recommend, idx_knowledge, idx_assistant
   openclaw.plugin.json    manifest (tool contracts, bundled skills)
@@ -409,5 +430,10 @@ The handbook describes `california_sold` as covering 2021–2025. The copy used 
 - **Semantic search says "isn't set up yet"**: no embeddings exist; run `npm run embed:listings`.
 - **Knowledge questions say "the knowledge base isn't indexed yet"**: run `npm run index:knowledge` (see setup step 8).
 - **WhatsApp stops replying, and `openclaw channels status` shows `ENOTFOUND web.whatsapp.com` … stopped**: the network dropped (e.g. sleep or a Wi-Fi change) and the channel didn't reconnect. Run `openclaw gateway restart`. If it keeps failing, check `nslookup web.whatsapp.com`; some networks block WhatsApp.
-- **WhatsApp replies with a Gemini `429 … RESOURCE_EXHAUSTED` error**: the chat model's tokens-per-minute limit was hit. Every model call resends OpenClaw's prompt and tool definitions (about 14K tokens), and one message takes at least two calls, so retries and resent messages add up fast. Wait a minute and send the message once. The Gemma fallback can't help here: its 16K tokens-per-minute limit barely fits one call.
+- **WhatsApp replies with a Gemini `429 … RESOURCE_EXHAUSTED` error even for one short message**: check `openclaw sessions list` for a session with a huge token count. Here it was `agent:coordinator:main`, the old shared session from before per-chat sessions (281K tokens, 5,187 messages). OpenClaw kept sending it to Gemini: it tried to compact it on every gateway restart (a ~250K-token request that can never fit the free tier's 250K tokens per minute) and ran a heartbeat on it every 30 minutes, using up the quota so the next real message got a 429. Fix: open the dashboard (http://127.0.0.1:18789/), select the coordinator agent, open **Home** (its main session) and send `/reset`; turn off the heartbeat with `openclaw config set agents.defaults.heartbeat.every '"0m"' --strict-json`. A normal WhatsApp turn is ~14K tokens (`/context detail` shows the breakdown). If it's a one-off, wait a minute and send the message once.
+- **`openclaw doctor --fix` sits at "Stopped the managed Gateway for Doctor repair" with no new log lines**: press Ctrl-C, then `openclaw gateway restart`. Doctor unloads the gateway's LaunchAgent, and `restart` reloads it; `gateway start` alone reports "not loaded". If needed, `openclaw gateway install --force`.
+- **"Ollama isn't reachable at http://127.0.0.1:11434"**: Ollama isn't running. Open the Ollama app (or run `ollama serve`) and try again. Semantic search and knowledge questions need it on every request.
+- **"Ollama doesn't have the model … Run: ollama pull …"**: run the `ollama pull` command it shows.
+- **Semantic search finds nothing, or says it isn't set up, right after switching `EMBED_PROVIDER`**: the new model has no vectors yet. Run `npm run embed:listings` and `npm run index:knowledge` with the new provider. Reload the plugin afterwards so WhatsApp picks up the `.env` change.
+- **The first semantic search or recommendation after a restart takes several seconds**: it's loading all ~55K vectors (about 170 MB) into memory. Later searches reuse them.
 - **`Gemini embeddings 429` repeating, or the indexer stops with "daily embedding quota reached"**: that's the free-tier limit (1,000 embeddings per day). Re-run the next day; it resumes where it stopped. Lower `EMBED_TPM` in `.env` if per-minute 429s are frequent.

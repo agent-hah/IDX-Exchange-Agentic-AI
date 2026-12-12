@@ -1,11 +1,11 @@
-import { EMBED_DIMS, EMBED_MODEL, embedQuery } from "../../embeddings/gemini.ts";
+import { embedDims, embedModel, embedQuery } from "../../embeddings/client.ts";
 import { cosine } from "../../embeddings/vectorMath.ts";
 import { loadKnowledgeIndex, type StoredChunk } from "./store.ts";
 
 /**
  * Week 8 — retrieval: question → the most relevant knowledge sections.
  *
- *   1. embed the question (one Gemini call, "question answering" task)
+ *   1. embed the question (one embedding call, "question answering" task)
  *   2. cosine similarity against every stored chunk
  *   3. small keyword boost when the question names the chunk's topic or an
  *      exact term it's about (DOM, california_sold, LM_Int2_3): embeddings are
@@ -57,7 +57,7 @@ export function keywordBoost(question: string, chunk: Pick<StoredChunk, "heading
 }
 
 export async function retrieve(question: string, topK = TOP_K): Promise<RetrievedSection[]> {
-  const index = await loadKnowledgeIndex(EMBED_MODEL, EMBED_DIMS);
+  const index = await loadKnowledgeIndex(embedModel(), embedDims());
   if (index.chunks.length === 0) return [];
 
   const q = await embedQuery(question, "question");

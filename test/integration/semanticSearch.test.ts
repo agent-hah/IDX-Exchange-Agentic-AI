@@ -6,7 +6,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { closeConnection, query } from "../../src/db/connection.ts";
-import { EMBED_DIMS, EMBED_MODEL, embedBatch } from "../../src/embeddings/gemini.ts";
+import { embedDims, embedModel, embedBatch } from "../../src/embeddings/client.ts";
 import { buildListingText, listingTitle, type ListingTextRow } from "../../src/embeddings/listingText.ts";
 import { getVector, loadVectorIndex, type VectorIndex } from "../../src/embeddings/store.ts";
 import { cosine } from "../../src/embeddings/vectorMath.ts";
@@ -16,9 +16,9 @@ import { route } from "../../src/index.ts";
 
 let index: VectorIndex;
 before(async () => {
-  index = await loadVectorIndex(EMBED_MODEL, EMBED_DIMS);
+  index = await loadVectorIndex(embedModel(), embedDims());
   assert.ok(index.ids.length > 0, "No embeddings yet. Run: npm run embed:listings -- --city Pasadena");
-  console.log(`Index: ${index.ids.length.toLocaleString()} listings · ${EMBED_MODEL} · ${EMBED_DIMS} dims`);
+  console.log(`Index: ${index.ids.length.toLocaleString()} listings · ${embedModel()} · ${embedDims()} dims`);
 });
 after(() => closeConnection());
 

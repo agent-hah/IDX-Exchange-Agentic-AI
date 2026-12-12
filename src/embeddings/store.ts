@@ -32,9 +32,29 @@ export async function ensureEmbeddingTable() {
       text_hash   CHAR(40)     NOT NULL,
       embedding   MEDIUMBLOB   NOT NULL,
       updated_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (L_ListingID),
+      PRIMARY KEY (L_ListingID, model, dims),
       KEY idx_model_dims (model, dims)
     ) CHARACTER SET utf8mb4`);
+  await migratePrimaryKey("listing_embeddings", ["L_ListingID", "model", "dims"]);
+}
+
+/**
+ * Tables created before the Ollama option had a one-column primary key, which
+ * allowed one vector per listing (or chunk). Widen it to include model and
+ * dims so vectors from different models can be stored side by side.
+ */
+export async function migratePrimaryKey(table: string, columns: string[]) {
+  const current = await query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
+      ORDER BY ORDINAL_POSITION`,
+    [table],
+  );
+  const have = current.map((c) => c.COLUMN_NAME);
+  if (have.length === 0 || have.join(",") === columns.join(",")) return;
+  if (!/^\w+$/.test(table) || !columns.every((c) => /^\w+$/.test(c))) throw new Error("bad identifier");
+  console.log(`Migrating ${table}: primary key (${have.join(", ")}) → (${columns.join(", ")})`);
+  await query(`ALTER TABLE ${table} DROP PRIMARY KEY, ADD PRIMARY KEY (${columns.join(", ")})`);
 }
 
 export interface EmbeddingRecord {
@@ -50,8 +70,7 @@ export async function upsertEmbeddings(model: string, dims: number, rows: Embedd
   await query(
     `INSERT INTO listing_embeddings (L_ListingID, model, dims, text_hash, embedding)
      VALUES ${placeholders}
-     ON DUPLICATE KEY UPDATE model = VALUES(model), dims = VALUES(dims),
-       text_hash = VALUES(text_hash), embedding = VALUES(embedding)`,
+     ON DUPLICATE KEY UPDATE text_hash = VALUES(text_hash), embedding = VALUES(embedding)`,
     params,
   );
 }

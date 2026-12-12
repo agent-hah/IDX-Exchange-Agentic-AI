@@ -1,4 +1,4 @@
-import { EMBED_DIMS, EMBED_MODEL } from "../../embeddings/gemini.ts";
+import { embedDims, embedModel } from "../../embeddings/client.ts";
 import { getVector, loadVectorIndex } from "../../embeddings/store.ts";
 import { cosine } from "../../embeddings/vectorMath.ts";
 import { getSession, updateSession } from "../../memory/session.ts";
@@ -159,7 +159,7 @@ export async function recommendationAgent(
     // Semantic part: compare stored listing embeddings (Week 6). If the target isn't
     // embedded yet, score on structure only. If it is, prefer embedded candidates so
     // un-embedded ones aren't unfairly ranked on 60 points instead of 100.
-    const index = await loadVectorIndex(EMBED_MODEL, EMBED_DIMS);
+    const index = await loadVectorIndex(embedModel(), embedDims());
     const targetVec = getVector(index, String(target.L_ListingID));
     if (targetVec) {
       const embedded = candidates.filter((c) =>

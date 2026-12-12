@@ -2,6 +2,7 @@ import { getSession, updateSession } from "../../memory/session.ts";
 import type { AgentResult } from "../../types.ts";
 import { fmtInt, fmtPrice, typeLabel } from "../../utils/format.ts";
 import { semanticSearch, type HardFilters, type SemanticSearchResult } from "./search.ts";
+import { OllamaUnavailableError } from "../../embeddings/ollama.ts";
 
 /**
  * Week 6 — semantic search agent: runs the search, formats WhatsApp cards,
@@ -96,6 +97,9 @@ export async function semanticSearchAgent(
     };
   } catch (error) {
     console.error("Semantic Search Skill Error:", error);
+    if (error instanceof OllamaUnavailableError) {
+      return { status: "not_ready" as const, intent: "semantic_search" as const, response: error.message };
+    }
     return {
       status: "error" as const,
       intent: "semantic_search" as const,

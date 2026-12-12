@@ -1,4 +1,5 @@
 import type { AgentResult } from "../../types.ts";
+import { OllamaUnavailableError } from "../../embeddings/ollama.ts";
 import { retrieve, type RetrievedSection } from "./retrieve.ts";
 
 /**
@@ -55,6 +56,9 @@ export async function knowledgeAgent(question: string): Promise<AgentResult<Know
     };
   } catch (error) {
     console.error("Knowledge Agent Error:", error);
+    if (error instanceof OllamaUnavailableError) {
+      return { status: "not_ready", intent, response: error.message };
+    }
     return {
       status: "error",
       intent,

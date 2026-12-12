@@ -1,6 +1,6 @@
 import { query } from "../../db/connection.ts";
 import { activeListingWhere, hasAnyFilter } from "../../db/listingFilters.ts";
-import { EMBED_DIMS, EMBED_MODEL, embedQuery } from "../../embeddings/gemini.ts";
+import { embedDims, embedModel, embedQuery } from "../../embeddings/client.ts";
 import { loadVectorIndex, type VectorIndex } from "../../embeddings/store.ts";
 import { dotRow, topK } from "../../embeddings/vectorMath.ts";
 import { parsePropertyQuery, type PropertyFilters } from "../propertySearch/parser.ts";
@@ -10,7 +10,7 @@ import { parsePropertyQuery, type PropertyFilters } from "../propertySearch/pars
  * The agent wrapper lives in agent.ts.
  *
  *   "charming craftsman with mountain views and character"
- *     → embed the query (1 Gemini call)
+ *     → embed the query (1 embedding call: Gemini or local Ollama)
  *     → cosine similarity against every stored listing vector (in memory)
  *     → top 5 active listings from rets_property
  *
@@ -134,7 +134,7 @@ export async function semanticSearch(
   };
 
   const [index, candidates, queryVec] = await Promise.all([
-    loadVectorIndex(EMBED_MODEL, EMBED_DIMS),
+    loadVectorIndex(embedModel(), embedDims()),
     candidateIds(filters),
     embedQuery(text.replace(/^semantic:\s*/i, "")),
   ]);

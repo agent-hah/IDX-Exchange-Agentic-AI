@@ -137,7 +137,7 @@ const KNOWLEDGE_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
     "then add a short 'Source:' line naming the document(s) you used. If the passages don't answer the question, say the knowledge base doesn't cover it. " +
     "Do not answer from general knowledge.",
   error:
-    "The knowledge base could not be searched (MySQL offline or Gemini unavailable). Tell the user it's temporarily unavailable. Do not answer from general knowledge.",
+    "The knowledge base could not be searched (MySQL offline or the embedding service unavailable). Tell the user it's temporarily unavailable. Do not answer from general knowledge.",
 };
 
 /** Week 9: an orchestrated reply combines several agents' answers, each under its own heading. */

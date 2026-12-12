@@ -14,7 +14,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { closeConnection, query } from "../db/connection.ts";
-import { DailyQuotaError, EMBED_DIMS, EMBED_MODEL, embedBatch, estimateTokens } from "../embeddings/gemini.ts";
+import { DailyQuotaError, embedDims, embedModel, embedBatch, estimateTokens } from "../embeddings/client.ts";
 import { textHash } from "../embeddings/listingText.ts";
 import { chunkDocument } from "../agents/knowledge/chunker.ts";
 import { loadKnowledgeDocs } from "../agents/knowledge/sources.ts";
@@ -93,11 +93,11 @@ async function main() {
     }
   }
   const tokens = all.reduce((n, c) => n + estimateTokens(`${c.heading} ${c.chunkText}`), 0);
-  console.log(`\n${docs.length} documents, ${all.length} chunks, ~${tokens.toLocaleString()} tokens to embed (${EMBED_MODEL}, ${EMBED_DIMS} dims)`);
+  console.log(`\n${docs.length} documents, ${all.length} chunks, ~${tokens.toLocaleString()} tokens to embed (${embedModel()}, ${embedDims()} dims)`);
   if (DRY_RUN) return;
 
   await ensureKnowledgeTable();
-  const existing = FORCE ? new Map<string, string>() : await existingHashes(EMBED_MODEL, EMBED_DIMS);
+  const existing = FORCE ? new Map<string, string>() : await existingHashes(embedModel(), embedDims());
   const todo = all.filter((c) => existing.get(c.chunkId) !== c.textHash);
   console.log(`${all.length - todo.length} unchanged, ${todo.length} to embed`);
 
@@ -108,11 +108,11 @@ async function main() {
       batch.map((c) => ({ title: c.heading, text: c.chunkText })),
       "document",
     );
-    await upsertChunks(EMBED_MODEL, EMBED_DIMS, batch.map((c, j) => ({ ...c, vector: vectors[j]! })));
+    await upsertChunks(embedModel(), embedDims(), batch.map((c, j) => ({ ...c, vector: vectors[j]! })));
     console.log(`  embedded ${Math.min(i + BATCH, todo.length)}/${todo.length}`);
   }
 
-  const removed = await deleteChunksExcept(all.map((c) => c.chunkId), EMBED_MODEL, EMBED_DIMS);
+  const removed = await deleteChunksExcept(all.map((c) => c.chunkId), embedModel(), embedDims());
   console.log(`done: ${all.length} chunks indexed${removed ? `, ${removed} stale chunks removed` : ""}`);
 }
 
