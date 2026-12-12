@@ -73,7 +73,7 @@ The system connects to a local MySQL schema.
 * **`rets_property`:** The active listing database containing 130+ fields, used for live search and discovery. It features a `FULLTEXT` index on listing remarks to support semantic vector search.
 * **`california_sold`:** The historical comps table containing 46 fields, utilized for market analytics, trend validation, and price modeling.
 
-See [Section 14](#14-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
+See [Section 15](#15-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)). Week 11 adds `email_drafts` and `saved_searches` ([Section 12](#12-week-11-email-agents--safety-guardrails)).
 
 ---
 
@@ -83,7 +83,7 @@ At a high level, OpenClaw takes the user's request from a conversation channel t
 
 ---
 
-## 5. Current Implementation (Weeks 2–10)
+## 5. Current Implementation (Weeks 2–11)
 
 Sections 1–4 describe the target design. This section describes what is built today.
 
@@ -101,6 +101,8 @@ src/index.ts  route(text, userId) ──► orchestrate()                      (
       ▼
 planTasks(): split into clauses, classify each (first match wins)
       │
+      ├── isEmailRequest?           ──► emailAgent()            (Week 11: drafts only, Section 12)
+      │                                  └── the data for the email, email_drafts, saved_searches
       ├── isKnowledgeQuestion?      ──► knowledgeAgent()        (Week 8)
       │                                  └── question embedding (Ollama/Gemini), knowledge_chunks
       ├── isMarketQuestion?         ──► marketStatsAgent()      (Week 5)
@@ -118,14 +120,14 @@ planTasks(): split into clauses, classify each (first match wins)
 AgentResult { status, intent, response, data? }
 ```
 
-In OpenClaw, the model either sends the whole message to the orchestrator (`idx_assistant`) or calls a specialist tool directly when it can fill in structured details (see [Section 12](#12-openclaw-integration)). `route()` is the same orchestrator, for tests and local scripts.
+In OpenClaw, the model either sends the whole message to the orchestrator (`idx_assistant`) or calls a specialist tool directly when it can fill in structured details (see [Section 13](#13-openclaw-integration)). `route()` is the same orchestrator, for tests and local scripts. Sending an email never goes through this path: only the approval-gated `idx_email_send` tool sends (Section 12).
 
 Every agent lives in its own folder under `src/agents/` and follows the same three layers: **parse** free text into a typed filter object (`parser.ts`), **query** MySQL with parameterized SQL (`queries.ts`), then **format** the result for WhatsApp (`agent.ts`). Every agent returns the same `AgentResult` type (`src/types.ts`):
 
 | Field | Meaning |
 |---|---|
-| `status` | `success`, `needs_input` (asked a follow-up), `empty` (nothing matched), `not_ready` (e.g. no embeddings yet), `error` |
-| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation`, `knowledge`, or `mixed` (the orchestrator merged several) |
+| `status` | `success`, `needs_input` (asked a follow-up), `empty` (nothing matched), `not_ready` (e.g. no embeddings yet), `pending_approval` (an email draft is waiting for the user), `error` |
+| `intent` | `property_search`, `market_stats`, `semantic_search`, `recommendation`, `knowledge`, `email`, `help` (the WhatsApp menu), or `mixed` (the orchestrator merged several) |
 | `response` | ready-to-send WhatsApp text |
 | `data` | structured payload, so other agents and the orchestrator can reuse results without re-querying |
 
@@ -136,6 +138,16 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | File | Week | Responsibility |
 |---|---|---|
 | `src/index.ts` | — | `route(text, userId)` → the orchestrator |
+| `src/agents/email/agent.ts` | 11 | `emailAgent()`: recipient, which email, compose, draft + WhatsApp preview; `previewText()`. Never sends |
+| `src/agents/email/intent.ts` | 11 | `isEmailRequest()`, `emailKind()`, `SEND_DRAFT`, `CANCEL_DRAFT` |
+| `src/agents/email/compose.ts` | 11 | `composeMarketReport()`, `composeListingAlert()`, `saveSearch()`, `composePropertySummary()`, `composeRecommendationDigest()` |
+| `src/agents/email/templates.ts` | 11 | `marketReportEmail()`, `listingAlertEmail()`, `propertySummaryEmail()`, `recommendationDigestEmail()` |
+| `src/agents/email/html.ts` | 11 | `esc()`, `safeUrl()`, `parsePhotoUrls()`, `layout()` and table/card blocks |
+| `src/agents/email/send.ts` | 11 | `draftEmail()` (step 1), `sendApprovedEmail()` (step 2, every send-time check), `discardDraft()` |
+| `src/agents/email/approval.ts` | 11 | Approval tokens: `requestApproval()` (the gate stores a token's hash), `verifyApproval()` (send time), `recordDecision()` (👎/timeout voids it) |
+| `src/agents/email/guard.ts` | 11 | `validateRecipient()`, `checkContent()`, `contentHash()`, `checkSendable()`, `checkRateLimit()`, `redactSecrets()` |
+| `src/agents/email/store.ts` | 11 | `email_drafts` / `saved_searches` (MySQL) and in-memory stores for tests; `claim()` stops double sends |
+| `src/agents/email/transport.ts` | 11 | `getTransport()`: Gmail via nodemailer, or the local `outbox/` |
 | `src/whatsapp/handler.ts` | 10 | `handleWhatsAppMessage()`, `onWhatsAppMessage()`: help menu, start over, formatting, friendly errors |
 | `src/whatsapp/format.ts` | 10 | `formatForWhatsApp()`, `fitForWhatsApp()`, `listingCard()`, `forOpenClawMarkdown()`, `whatsAppIssues()` |
 | `src/orchestrator/plan.ts` | 9 | `splitClauses()`, `classify()`, `planTasks()` |
@@ -183,7 +195,7 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 
 ### Sessions
 
-`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain. The Week 8 knowledge agent is stateless: definitions don't depend on the conversation. The Week 9 orchestrator keeps no state of its own; the agents it runs use the same session as when called directly, so a search started in a mixed message continues with the next message.
+`session.ts` holds one `UserSession` per `userId` in a `Map`. It stores the accumulated property filters, `lastResults` (the last listings shown, written by property search and semantic search), and `conversationStep`. State lives in memory, so it resets when the process restarts. The Week 5 market agent reads the session's `city` to answer follow-ups like *"how's the market there?"*, but never writes to the session. The Week 6 semantic agent reads `city` too, and writes `lastResults` (and `city`, when the query names one) so the Week 7 recommendation engine can find listings similar to one the user just saw. The Week 7 agent reads `lastResults` to resolve "#2", then replaces it with its own recommendations so references chain. The Week 8 knowledge agent is stateless: definitions don't depend on the conversation. The Week 9 orchestrator keeps no state of its own; the agents it runs use the same session as when called directly, so a search started in a mixed message continues with the next message. The Week 11 email agent reads the search filters (for alerts) and `lastResults` ("email me #2"), and writes `email` (the address to reuse) and `pendingEmail` (a request waiting for an address). Drafts themselves live in MySQL, not the session, so they survive a restart.
 
 ---
 
@@ -457,7 +469,7 @@ For each recommendation: average close price per sqft of residential sales in th
 
 ### Proof (WhatsApp)
 
-After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 12](#12-openclaw-integration).)
+After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 13](#13-openclaw-integration).)
 
 <img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: Irvine search, then 'more like #2' with five scored, comp-checked recommendations" width="420">
 
@@ -616,7 +628,7 @@ The handbook's mixed request in one message: a Pasadena market snapshot ($1.29M 
 
 ### Goal
 
-Handbook Week 10: connect the multi-agent system to WhatsApp with an `onWhatsAppMessage()` handler, WhatsApp-friendly formatting, and graceful errors. WhatsApp itself was already connected through OpenClaw ([Section 12](#12-openclaw-integration)), so this week is the layer between the channel and the orchestrator.
+Handbook Week 10: connect the multi-agent system to WhatsApp with an `onWhatsAppMessage()` handler, WhatsApp-friendly formatting, and graceful errors. WhatsApp itself was already connected through OpenClaw ([Section 13](#13-openclaw-integration)), so this week is the layer between the channel and the orchestrator.
 
 ### What OpenClaw already provides, and what this layer adds
 
@@ -681,7 +693,110 @@ The photo count comes from `L_PictureCount` (`PhotoCount` in `ListingRow`); "1 d
 
 ---
 
-## 12. OpenClaw Integration
+## 12. Week 11: Email Agents & Safety Guardrails
+
+### Goal
+
+Handbook Week 11: automated email workflows for listing alerts, market reports and property summaries, with strict human-approval guardrails so no email is ever sent without explicit confirmation. Deliverables: an email agent with a draft-then-approve workflow, a weekly market report template populated from `california_sold`, and a passing safety guardrail test suite.
+
+### The four emails
+
+| Email | Ask | Data | Template |
+|---|---|---|---|
+| Weekly market report | *"Email me the weekly market report for Irvine"* | `california_sold`: this week (the last 7 days of the data) vs. the week before, the 12-month report from Week 5 (`getMarketReport`), monthly medians, up to 10 recent closings; inventory from `rets_property` | `marketReportEmail()` |
+| New-listing alert | *"Save this search and email me new listings"* | The conversation's search filters → `saved_searches`; active listings via `activeListingWhere()` (≤ 50 rows), newest on market first, minus listings already sent to that address | `listingAlertEmail()` |
+| Property summary | *"Email me a summary of #2"* | One `rets_property` row (photos from `L_Photos`, remarks, HOA, lot, agent), `validateWithComps()` and up to 5 similar-size recent sales | `propertySummaryEmail()` |
+| Recommendation digest | *"Email me homes similar to #2"* | The Week 7 `recommendationAgent()` result, plus one photo per listing | `recommendationDigestEmail()` |
+
+Every template returns `{ subject, html, text }`: inline-styled HTML (Gmail strips `<style>` blocks) and a plain-text version, which is also the WhatsApp preview.
+
+### Draft, then approve
+
+```text
+"Email me the weekly market report for Irvine at jane@example.com"
+   │  model → idx_email_draft            (or idx_assistant → orchestrator → emailAgent)
+   ▼
+emailAgent(): recipient (message / hint / the one used earlier; asks if none) → which email → compose → draftEmail()
+   │  email_drafts row: status pending_approval, content_hash, expires in 60 min
+   ▼
+status "pending_approval": "📧 Email draft (not sent yet) · To · Subject · preview · Reply send or cancel"
+   │
+"send it"
+   │  model → idx_email_send { draftId }
+   │  (or "Send" reaching idx_assistant / idx_email_draft while a draft waits: the same gate applies)
+   ▼
+OpenClaw before_tool_call → emailApprovalGate()
+   │  checkSendable(draft) fails → block (nothing asked, nothing sent)
+   │  otherwise: requestApproval() → random token; only sha256(token + content hash) goes on the draft row
+   │  returns params override { draftId, approvalToken } + requireApproval: "Send email to …" / subject / allow-once | deny, 5 min
+   ▼
+WhatsApp approval prompt → user reacts 👍 (or /approve <id> allow-once)
+   │  OpenClaw applies the hook's params override ONLY on approval → the tool receives approvalToken
+   │  (👎 / timeout: call blocked, token never delivered; onResolution clears the stored hash)
+   ▼
+idx_email_send.execute → sendApprovedEmail(draftId, userId, approvalToken)
+   1. verifyApproval()                     token matches the stored hash for this content, ≤ 6 min old
+   2. checkSendable()                      same conversation, pending, not expired, unchanged, valid recipient, safe HTML
+   3. checkRateLimit()                     ≤ 20 sends per conversation per 24 h
+   4. claim()                              pending_approval → sending + token cleared, in one conditional UPDATE
+   5. transport.send()                     Gmail (App Password) or outbox/<time>-<id>.eml
+   6. finish(sent | failed)                + saved search remembers the listings it sent
+   ▼
+"✅ Sent "Weekly market report: Irvine …" to jane@example.com via Gmail."
+```
+
+👎, a timeout, or no approval route all block the call in OpenClaw before our code runs. If the gate were somehow skipped, `sendApprovedEmail()` would have no valid token, and it refuses.
+
+### Safety rules, and where each is enforced
+
+| Handbook rule | Enforcement | Test (`test/unit/emailSafety.test.ts`) |
+|---|---|---|
+| Never send without explicit approval; queue as a draft, show a preview, require confirmation | The agent and `idx_email_draft` only create drafts. Sending exists only in `idx_email_send`, which OpenClaw gates with `requireApproval` (`allow-once`/`deny`, no "allow always"). The proof of approval is a random token the gate creates and OpenClaw passes to the tool only after the user approves. The model never sees it, and only its hash is stored. It's single-use, expires after 6 minutes, and is bound to the draft and its content hash | drafting never sends; no token or a made-up one, deny, timeout, cancel or an unknown decision → nothing sent; a newer request voids the older token; a token for one draft can't send another; content or recipient changed after approval → refused; tokens expire, are stored only as a hash and can't be reused; the gate asks for exactly one draft and only offers allow-once/deny; a token the model puts in the call is replaced; 👎 → refused |
+| Every outbound action requires approval, and nothing runs autonomously | One send per draft: `claim()` is atomic, so a resend or two simultaneous sends can't both go out. Only the conversation that drafted it can send it, within 60 minutes. At most 20 sends a day. OpenClaw is built to reject approvals on unattended runs (cron, heartbeat; see `trigger` in its hook context), so a scheduled job can draft but not send | sent once, then refused; two simultaneous sends → one; another conversation → refused; expired → refused; discarded → refused; daily limit; a failed send is marked failed and not silently retried |
+| Never expose API keys or credentials in logs | The password is read only by `emailPassword()` for the transport; it isn't part of `config`. SMTP errors pass through `redactSecrets()` before they're stored or shown. Logs mask addresses (`ja•••@gmail.com`) | secrets redacted from errors; a Gmail error that echoes the password reaches the user redacted; `config.email` has no password |
+| Return result sets of ≤ 50 rows per query | Every email query has `LIMIT 50` or less; emails show at most 10 listings | listing alert capped at 10 |
+| (Email-specific) | One plain recipient address, no line breaks, commas or display names (header injection). Subjects are cleaned to one line. All database text is HTML-escaped; only http(s) links and images; no `<script>`, event handlers or `javascript:` URLs; size cap | recipient validation; injected `Bcc:` refused; unsafe HTML refused; templates escape listing text and drop `javascript:` photos |
+
+### Design decisions
+
+- **OpenClaw's approval prompt, not a chat keyword.** If "send it" alone sent the email, the model would decide when something leaves the system, and a model can misread, or be told by text inside a listing to call a tool. Instead the send tool is gated by OpenClaw's plugin approval flow: the user sees the recipient and subject and decides with 👍/👎 (or `/approve`).
+- **How the tool knows the user approved: a token passed through OpenClaw.** The gate returns a parameter override carrying a fresh random token, and OpenClaw applies a hook's overrides only after approval. So the token reaching the tool is proof of 👍. Only the token's hash is stored, on the draft row in MySQL. The first version kept the approval in memory, written by OpenClaw's `onResolution` callback. In the live WhatsApp test, OpenClaw recorded the 👍 ("Plugin approval allowed once") but the send tool found no approval and refused. The hook and the tool evidently didn't share module state (OpenClaw runs plugins from captured copies). The send failed closed, as designed, and the token carried in the call's parameters doesn't depend on shared memory.
+- **Two independent locks.** OpenClaw blocks the call without an approval, and our code refuses without a valid token for that exact content. Either one alone stops an unapproved email, and the second one doesn't depend on OpenClaw's configuration.
+- **Drafts in MySQL.** `email_drafts` keeps every draft's recipient, content, hash and outcome (sent, failed, discarded, expired), so there's an audit trail and drafts survive a Gateway restart. Timestamps are passed from Node, never `NOW()`, because the MySQL container runs in UTC while mysql2 writes local time.
+- **Alerts remember what they sent.** `saved_searches` is keyed by recipient and a readable label (*"Irvine · up to $1,500,000 · 3+ beds"*). After an alert is sent, its listing ids are added to `sent_listing_ids`, so the next alert only has new listings. The data is a static snapshot, so "new" means "not sent to you before", newest on market first.
+- **Gmail or the outbox.** nodemailer's Gmail transport needs an App Password, which is free but needs 2-Step Verification. Without one, the same message is written to `outbox/*.eml`, so the whole workflow works and can be demonstrated without real sends.
+- **The handbook's names.** `draftEmail()` and `sendApprovedEmail()` keep the handbook's two steps. `sendApprovedEmail()` takes a draft id instead of a draft object, so the content sent is always the stored, approved content and never something the caller passes in.
+
+### Proof (WhatsApp + Gmail)
+
+*"Email me the weekly market report for Irvine at …"* produced the draft preview. A single capitalized *"Send"* triggered OpenClaw's plugin approval for `idx_email_send`. The screenshot is from after the fixes below, so the prompt shows only the recipient and subject, with Allow Once / Deny. After 👍, `idx_email_send` received the approval token and the email went out through Gmail. It arrived with every section filled from `california_sold`: this week vs. last, the period's stats, the monthly median table and the 10 most recent closings.
+
+<img src="docs/images/week11-whatsapp-email-draft.png" alt="WhatsApp: the weekly market report draft preview, marked not sent yet" width="640">
+
+<img src="docs/images/week11-whatsapp-email-approval.png" alt="WhatsApp: OpenClaw's plugin approval prompt for idx_email_send, a 👍 reaction, and the sent confirmation" width="640">
+
+Fixes made during live testing, before the final run shown:
+- The first "Send" (capitalized, as a phone types it) went to `idx_assistant` instead of `idx_email_send`. The email agent's reply had the generic draft guidance ("don't call `idx_email_send` now"), so the model asked again. Lowercase "send" happened to get `idx_email_send`. Guidance alone wasn't enough: it still left the send depending on the model making a second tool call. So the approval gate now also pauses `idx_assistant` and `idx_email_draft` when their message is a "send it" (`SEND_DRAFT`, case-insensitive) and a draft is waiting. It adds `sendDraftId` plus the approval token, and that tool sends on 👍. Whichever of these tools the model picks, "Send" brings up the approval prompt. The `send_requested` guidance remains as a fallback.
+- In the next run, "Send" got no tool call at all: Flash Lite replied "Let me know if you'd like me to send this draft", while a typo, "Sebd", got `idx_email_send`. Gating can't catch a message no tool receives. So a `before_prompt_build` hook, `emailTurnHint()`, now reads the user's current message (`currentUserMessage`, never reconstructed history). When it's a bare send or cancel and a draft is waiting in that conversation, the hook appends one line telling the model which tool to call for which draft. It also narrows the turn's tools (`toolsAllow`) to `idx_email_send` and `idx_email_discard`. The hook can't approve or send anything; the 👍 gate still decides. OpenClaw requires `plugins.entries.idx-exchange.hooks.allowConversationAccess: true` for a non-bundled plugin to use this hook.
+- The report's period heading now says "Last ~6 months … the data starts …" when the data is shorter than the 12-month window.
+
+### Testing
+
+- `npm test`:
+  - `test/unit/emailSafety.test.ts` (28 tests): the guardrail suite in the table above, plus the agent drafting without sending and asking for an address instead of guessing one, and the outbox writing a real `.eml`.
+  - `test/unit/emailTemplates.test.ts` (8 tests): the four templates (subjects, week-over-week numbers, comp verdicts, 10-listing cap), HTML escaping and safe photo URLs, `L_Photos` parsing, request recognition, and orchestrator routing (*"Find 3-bedroom homes in Irvine and email me the weekly market report"* → property search + email).
+- `npm run test:email` (`test/integration/email.test.ts`), against MySQL:
+  - the weekly market report template is filled from `california_sold`, and a property summary is built for a real Irvine listing
+  - a WhatsApp conversation: search, then draft a summary, a listing alert and a market report, which reuses the address; nothing is sent
+  - "send it" → refused without approval → approved → delivered once to a temporary outbox → a resend is refused
+  - the next alert skips listings already sent
+  - "cancel" discards a draft
+  - a similar-homes digest
+  - HTML previews of each template are written to `outbox/previews/`
+
+---
+
+## 13. OpenClaw Integration
 
 ### How a WhatsApp message reaches the agents
 
@@ -721,6 +836,9 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 | `idx_recommend` | `recommendationAgent` | `request` | `resultNumber` (position in the last list shown), `address`, `listingId` |
 | `idx_knowledge` | `knowledgeAgent` | `question` | — |
 | `idx_assistant` | `orchestrate()` (Week 9) | `message` | `newSearch` |
+| `idx_email_draft` | `emailAgent()` (Week 11) | `request` | `to`, `kind`, `city`, `zip`, `resultNumber`, `address`, `listingId` |
+| `idx_email_send` | `sendApprovedEmail()` (Week 11), behind the approval gate | `draftId` | — |
+| `idx_email_discard` | `discardDraft()` (Week 11) | — | `draftId` |
 
 - **The model's understanding beats the regexes.** The model always passes the user's own words, and fills in the structured fields it understood. Agents take these as `hints`: non-null hints override what the regex parsers extracted. A request like "pasadena houses, 4 bedrooms, max 1.6m" therefore works even though the Week 2 parser only finds cities after the word "in". With no hints, behavior is unchanged; all 20 baseline replies were re-verified as identical.
 - **Several property types.** "Condos and townhomes" is passed as `propertyTypes: ["Condominium", "Townhouse"]` and becomes `L_Type_ IN (…)` in `activeListingWhere()`. The Week 2 parser also detects several types in plain text. A later single choice ("just townhomes") replaces the earlier set. Property cards now show each listing's type (House / Condo / Townhome), so results can be checked at a glance.
@@ -761,7 +879,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 13. Runtime and Tooling
+## 14. Runtime and Tooling
 
 - TypeScript runs directly on Node (24.22.1+, which the OpenClaw submodule requires) using built-in type stripping; there is no build step.
 - Because of that, type-only imports must use `import type` / `import { type X }`, and relative imports include the `.ts` extension.
@@ -772,7 +890,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 14. Data Notes
+## 15. Data Notes
 
 Profiling the local `california_sold` import (October 2026):
 

@@ -29,7 +29,14 @@ import { knowledgeAgent } from "../src/agents/knowledge/agent.ts";
 import { handleWhatsAppMessage } from "../src/whatsapp/handler.ts";
 import { formatForWhatsApp, forOpenClawMarkdown } from "../src/whatsapp/format.ts";
 import { clearSession } from "../src/memory/session.ts";
+import { defaultEmailDeps, emailAgent, type EmailDeps, type EmailHints } from "../src/agents/email/agent.ts";
+import { APPROVAL_PROMPT_MS, recordDecision, requestApproval } from "../src/agents/email/approval.ts";
+import { checkSendable } from "../src/agents/email/guard.ts";
+import { CANCEL_DRAFT, SEND_DRAFT } from "../src/agents/email/intent.ts";
+import { discardDraft, sendApprovedEmail } from "../src/agents/email/send.ts";
+import { describeTransport, getTransport, type EmailTransport } from "../src/agents/email/transport.ts";
 import type { AgentResult } from "../src/types.ts";
+import type { EmailDraft } from "../src/agents/email/types.ts";
 
 // ---------------------------------------------------------------------------
 // Minimal local types for the parts of the OpenClaw plugin API we use
@@ -71,6 +78,24 @@ interface PluginApi {
     factory: (ctx: ToolContext) => AgentTool,
     opts: { name: string },
   ) => void;
+  /** Lifecycle hooks (openclaw/src/plugins/hook-types.ts). Used by Week 11 email. */
+  on?: {
+    (hookName: "before_tool_call", handler: (event: ToolCallEvent, ctx: ToolContext) => unknown): void;
+    (hookName: "before_prompt_build", handler: (event: PromptBuildEvent, ctx: ToolContext) => unknown): void;
+  };
+}
+/** The parts of OpenClaw's before_prompt_build event we use. */
+interface PromptBuildEvent {
+  prompt: string;
+  /** The user's current message as sent (absent on older harnesses). */
+  currentUserMessage?: string;
+}
+/** The parts of OpenClaw's before_tool_call event we use. */
+interface ToolCallEvent {
+  toolName: string;
+  params: Record<string, unknown>;
+  runId?: string;
+  toolCallId?: string;
 }
 type JsonSchema = Record<string, unknown>;
 
@@ -128,6 +153,9 @@ const GUIDANCE: Record<AgentResult["status"], string> = {
   empty:
     "Nothing matched. Tell the user, and suggest loosening the criteria as described. Do not make up listings.",
   not_ready: "This feature is not set up yet. Tell the user what is missing.",
+  pending_approval:
+    "An email DRAFT was created. Nothing has been sent. The user has NOT seen it yet: your reply must contain the full preview below, copied exactly. " +
+    "Then wait. Call idx_email_send only after the user explicitly says to send it in a later message; sending also needs their approval in OpenClaw's prompt.",
   error:
     "The MLS database could not be queried (MySQL offline or misconfigured). Tell the user the data is temporarily unavailable. Do not answer from general knowledge.",
 };
@@ -151,11 +179,39 @@ const MIXED_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
   needs_input:
     "Part of the user's request needs more information. Ask the follow-up question(s) shown and call idx_assistant again with the user's answer. " +
     "If a section says it couldn't be answered or hit an issue, tell the user that part is temporarily unavailable.",
+  pending_approval:
+    "This reply combines several IDX agents' answers, and one section is an email DRAFT. NOTHING HAS BEEN SENT. The user has NOT seen any of it yet: " +
+    "your reply must contain every section in full, copied exactly. Call idx_email_send only after the user explicitly says to send the draft in a later message. " +
+    "Never say the email was sent.",
 };
+
+/** Week 11: email results. The model must never claim an email was sent unless the send tool says so. */
+const EMAIL_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
+  pending_approval:
+    "An email DRAFT is waiting for the user. NOTHING HAS BEEN SENT. The user has NOT seen this text yet: your reply must contain the full text below, copied exactly. " +
+    "Do not call idx_email_send now. Call it (with the draftId from this result) only after the user explicitly tells you to send it in a later message; " +
+    "OpenClaw will then ask them to approve. If they want changes, draft a new email with idx_email_draft. Never say the email was sent.",
+  success: "Tell the user exactly this (copy it). Do not add anything about other emails.",
+  needs_input: "Ask the user this question, then call idx_email_draft again with their answer.",
+  empty: "Tell the user this. Nothing was sent.",
+  error: "The email was NOT sent. Tell the user the reason below, plainly. Do not retry unless the user asks, and never say it was sent.",
+};
+
+/** "send it" reached the email agent (e.g. through idx_assistant): go straight to the gated send tool. */
+function sendRequestedGuidance(r: AgentResult): string | undefined {
+  const d = r.data as { action?: string; draftId?: string } | undefined;
+  if (r.intent !== "email" || d?.action !== "send_requested" || !d.draftId) return undefined;
+  return (
+    `The user asked to send email draft ${d.draftId}. Call idx_email_send with draftId "${d.draftId}" now, before replying; ` +
+    "OpenClaw will ask the user to approve it. Do not ask the user to confirm again, and don't say it was sent unless idx_email_send returns success."
+  );
+}
 
 /** What the model sees: status + how to use it + the agent's reply. */
 export function toToolResult(r: AgentResult): ToolResult {
   const guidance =
+    sendRequestedGuidance(r) ??
+    (r.intent === "email" ? EMAIL_GUIDANCE[r.status] : undefined) ??
     (r.intent === "knowledge" ? KNOWLEDGE_GUIDANCE[r.status] : undefined) ??
     (r.intent === "mixed" ? MIXED_GUIDANCE[r.status] : undefined) ??
     GUIDANCE[r.status];
@@ -206,6 +262,9 @@ export const TOOL_NAMES = [
   "idx_recommend",
   "idx_knowledge",
   "idx_assistant",
+  "idx_email_draft",
+  "idx_email_send",
+  "idx_email_discard",
 ] as const;
 
 function propertySearchTool(ctx: ToolContext): AgentTool {
@@ -481,8 +540,34 @@ function knowledgeTool(): AgentTool {
   };
 }
 
+/**
+ * Week 11: filled in by emailApprovalGate (after the user approves) when a "send it" message
+ * reaches idx_assistant or idx_email_draft instead of idx_email_send. The model never sets them.
+ */
+const GATE_FILLED: Record<string, JsonSchema> = {
+  sendDraftId: str("Leave this out. Filled in by OpenClaw's approval step."),
+  approvalToken: str("Leave this out. Filled in by OpenClaw's approval step after the user approves."),
+};
+
+/** Send one approved draft and describe the outcome. Shared by every tool the approval gate can pause. */
+async function sendDraftNow(ctx: ToolContext, deps: EmailDeps, transport: () => EmailTransport, draftId: string, approvalToken: unknown): Promise<AgentResult> {
+  let t: EmailTransport;
+  try {
+    t = transport();
+  } catch (err) {
+    return { status: "error", intent: "email", response: `${(err as Error).message}. Nothing was sent.` };
+  }
+  const out = await sendApprovedEmail(draftId, sessionIdFor(ctx), approvalToken, { store: deps.drafts, savedSearches: deps.savedSearches, transport: t });
+  if (!out.ok) return { status: "error", intent: "email", response: out.reason };
+  const response =
+    out.result.transport === "gmail"
+      ? `✅ Sent "${out.draft.subject}" to ${out.draft.to} via Gmail.`
+      : `✅ Approved and saved "${out.draft.subject}" for ${out.draft.to} to ${describeTransport(t)}: ${out.result.location}`;
+  return { status: "success", intent: "email", response, data: { draftId, messageId: out.result.messageId, transport: out.result.transport } };
+}
+
 /** Week 9: the single entry point. The orchestrator decides which agents to run. */
-function assistantTool(ctx: ToolContext): AgentTool {
+function assistantTool(ctx: ToolContext, deps: () => EmailDeps, transport: () => EmailTransport): AgentTool {
   return {
     name: "idx_assistant",
     label: "IDX assistant (orchestrator)",
@@ -503,10 +588,13 @@ function assistantTool(ctx: ToolContext): AgentTool {
           type: "boolean",
           description: "True when the user starts over or switches to a different search, to clear earlier search filters.",
         },
+        ...GATE_FILLED,
       },
     },
     async execute(_id, p) {
       return safely("mixed", async () => {
+        // "Send" with a draft waiting: the approval gate paused this call and, on 👍, added the token.
+        if (p.sendDraftId) return sendDraftNow(ctx, deps(), transport, String(p.sendDraftId), p.approvalToken);
         const userId = sessionIdFor(ctx);
         if (p.newSearch === true) clearSession(userId);
         return handleWhatsAppMessage(String(p.message ?? ""), userId);
@@ -515,11 +603,190 @@ function assistantTool(ctx: ToolContext): AgentTool {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Week 11: email. Drafting is free; sending is gated by a human approval.
+// ---------------------------------------------------------------------------
+const EMAIL_KINDS = ["market_report", "listing_alert", "property_summary", "recommendation_digest"] as const;
+
+function emailDraftTool(ctx: ToolContext, deps: () => EmailDeps, transport: () => EmailTransport): AgentTool {
+  return {
+    name: "idx_email_draft",
+    label: "Draft an email",
+    catalogMode: "direct-only",
+    description:
+      "DRAFT an email (it is NOT sent): a weekly market report for a city (from california_sold), new-listing alerts for the user's search (saves the search), " +
+      "a property summary of a listing shown earlier (photos, price, comps), or a digest of homes similar to one. Returns a preview and a draftId. " +
+      "Use when the user asks to email, send or forward something. Show the preview; nothing goes out until the user says to send it and approves it.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["request"],
+      properties: {
+        request: str("The user's request, copied in their own words."),
+        to: str("Recipient email address, exactly as the user gave it. Only if the user stated it; never guess an address."),
+        kind: { type: "string", enum: [...EMAIL_KINDS], description: "Which email: market_report, listing_alert, property_summary or recommendation_digest." },
+        city: str("California city for a market report or listing alert."),
+        zip: { type: "string", pattern: "^9[0-6][0-9]{3}$", description: "California ZIP code for a market report." },
+        resultNumber: { type: "integer", minimum: 1, maximum: 10, description: "Position of the listing in the most recent list shown (1 = first), for a summary or similar-homes digest." },
+        address: str("Street address of the listing, as shown in an earlier result."),
+        listingId: str("MLS listing id (L_ListingID), only if known from a previous result."),
+        ...GATE_FILLED,
+      },
+    },
+    async execute(_id, p) {
+      if (p.sendDraftId) return safely("email", () => sendDraftNow(ctx, deps(), transport, String(p.sendDraftId), p.approvalToken));
+      return safely("email", async () =>
+        emailAgent(
+          String(p.request ?? ""),
+          sessionIdFor(ctx),
+          definedOnly({ to: p.to, kind: p.kind, city: p.city, zip: p.zip, resultNumber: p.resultNumber, address: p.address, listingId: p.listingId }) as EmailHints,
+          deps(),
+        ),
+      );
+    },
+  };
+}
+
+/**
+ * Sends ONE approved draft. OpenClaw runs emailApprovalGate() before this, which asks the user
+ * to approve; without a recorded approval for this exact draft, sendApprovedEmail() refuses.
+ */
+function emailSendTool(ctx: ToolContext, deps: () => EmailDeps, transport: () => EmailTransport): AgentTool {
+  return {
+    name: "idx_email_send",
+    label: "Send an approved email",
+    catalogMode: "direct-only",
+    description:
+      "Send an email draft created by idx_email_draft, ONLY after the user has explicitly said to send it (e.g. 'send it', 'yes, send'). " +
+      "OpenClaw will ask the user to approve this exact email (👍/👎 or /approve) before it goes out. Never call this in the same turn as idx_email_draft, " +
+      "and never to retry a send the user denied.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["draftId"],
+      properties: {
+        draftId: str("The draftId returned by idx_email_draft."),
+        approvalToken: str("Leave this out. OpenClaw's approval step fills it in after the user approves; you never set it."),
+      },
+    },
+    async execute(_id, p) {
+      // approvalToken is added by emailApprovalGate's parameter override, which OpenClaw applies only after the user approves.
+      return safely("email", () => sendDraftNow(ctx, deps(), transport, String(p.draftId ?? "").trim(), p.approvalToken));
+    },
+  };
+}
+
+function emailDiscardTool(ctx: ToolContext, deps: () => EmailDeps): AgentTool {
+  return {
+    name: "idx_email_discard",
+    label: "Discard an email draft",
+    catalogMode: "direct-only",
+    description: "Discard an email draft the user doesn't want (e.g. 'cancel', 'don't send it'). Nothing is sent. Leave draftId out to discard the newest waiting draft.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: [],
+      properties: { draftId: str("The draftId returned by idx_email_draft.") },
+    },
+    async execute(_id, p) {
+      return safely("email", async () => {
+        const d = deps();
+        const userId = sessionIdFor(ctx);
+        const draft = p.draftId ? await d.drafts.get(String(p.draftId)) : await d.drafts.latestPending(userId);
+        if (!draft || !(await discardDraft(draft.id, userId, d.drafts))) {
+          return { status: "empty", intent: "email", response: "There's no waiting email draft to discard." };
+        }
+        return { status: "success", intent: "email", response: `🗑 Discarded the draft to ${draft.to} ("${draft.subject}"). Nothing was sent.` };
+      });
+    },
+  };
+}
+
+/**
+ * The approval gate (before_tool_call). For idx_email_send it checks the draft, then asks
+ * OpenClaw to get the user's approval for that exact draft. It creates a one-time approval
+ * token (only its hash is stored, on the draft row) and returns it as a parameter override:
+ * OpenClaw applies overrides only after the user approves, so idx_email_send receives the
+ * token only on 👍. Any token the model put in the call is replaced. 👎 or a timeout also
+ * voids the stored hash through onResolution.
+ * If the draft can't be sent (wrong conversation, already sent, expired…) the call is blocked
+ * before the user is even asked.
+ */
+/** Tools that also send when the user's message is just "send it" (field holding the user's words). */
+const SEND_VIA_MESSAGE: Record<string, string> = { idx_assistant: "message", idx_email_draft: "request" };
+
+export async function emailApprovalGate(event: ToolCallEvent, ctx: ToolContext, deps: EmailDeps = defaultEmailDeps()) {
+  const userId = sessionIdFor(ctx);
+  let draft: EmailDraft | null;
+  let override: Record<string, unknown>;
+  if (event.toolName === "idx_email_send") {
+    const requested = typeof event.params?.draftId === "string" ? event.params.draftId.trim() : "";
+    draft = requested ? await deps.drafts.get(requested) : await deps.drafts.latestPending(userId);
+    const check = checkSendable(draft, userId);
+    if (!draft || !check.ok) {
+      return { block: true, blockReason: `${check.ok ? "No draft to send." : check.reason} Nothing was sent.` };
+    }
+    override = { draftId: draft.id };
+  } else {
+    // "Send" (any capitalization) that reached idx_assistant or idx_email_draft: ask for approval right
+    // here, so sending doesn't depend on the model making a second tool call.
+    const field = SEND_VIA_MESSAGE[event.toolName];
+    const text = field ? event.params?.[field] : undefined;
+    if (typeof text !== "string" || !SEND_DRAFT.test(text)) return undefined;
+    draft = await deps.drafts.latestPending(userId);
+    if (!draft || !checkSendable(draft, userId).ok) return undefined; // the agent explains there's nothing to send
+    override = { sendDraftId: draft.id };
+  }
+  const approvalToken = await requestApproval(deps.drafts, draft);
+  return {
+    params: { ...event.params, ...override, approvalToken },
+    // Kept short: OpenClaw adds its own lines (id, tool, expiry, /approve commands) around these two.
+    requireApproval: {
+      title: `📧 Email ${draft.to}`.slice(0, 80),
+      description: draft.subject.slice(0, 512),
+      severity: "warning" as const,
+      allowedDecisions: ["allow-once", "deny"] as ("allow-once" | "deny")[],
+      timeoutMs: APPROVAL_PROMPT_MS,
+      onResolution: (decision: string) => recordDecision(deps.drafts, draft.id, decision),
+    },
+  };
+}
+
+/**
+ * Week 11 (before_prompt_build): a plain "Send" / "send it" / "cancel" right after a draft is
+ * easy for a small model to answer with chat text instead of a tool call (seen live: "Send" got
+ * "Let me know if you'd like me to send this draft"). When the user's message is exactly that and
+ * a draft is waiting in this conversation, tell the model which tool to call and narrow this
+ * turn's tools to the email decision. Sending still requires the 👍 approval (emailApprovalGate).
+ * Needs plugins.entries.idx-exchange.hooks.allowConversationAccess = true.
+ */
+export async function emailTurnHint(event: PromptBuildEvent, ctx: ToolContext, deps: EmailDeps = defaultEmailDeps()) {
+  const text = event.currentUserMessage;
+  if (typeof text !== "string") return undefined; // don't guess the request from reconstructed history
+  const send = SEND_DRAFT.test(text);
+  if (!send && !CANCEL_DRAFT.test(text)) return undefined;
+  const draft = await deps.drafts.latestPending(sessionIdFor(ctx));
+  if (!draft) return undefined;
+  const about = `email draft ${draft.id} ("${draft.subject}" to ${draft.to})`;
+  return send
+    ? {
+        appendContext:
+          `[IDX email] The user's message "${text.trim()}" asks you to send ${about}. ` +
+          `Call idx_email_send with draftId "${draft.id}" now, without replying first. OpenClaw will then ask the user to approve it.`,
+        toolsAllow: ["idx_email_send", "idx_email_discard"],
+      }
+    : {
+        appendContext: `[IDX email] The user's message "${text.trim()}" asks you to discard ${about}. Call idx_email_discard with draftId "${draft.id}" now.`,
+        toolsAllow: ["idx_email_discard"],
+      };
+}
+
 const plugin = {
   id: "idx-exchange",
   name: "IDX Exchange Real Estate",
   description:
-    "California MLS property search, market statistics, semantic search, recommendations, a real estate knowledge base and an orchestrator over the IDX Exchange datasets.",
+    "California MLS property search, market statistics, semantic search, recommendations, a real estate knowledge base, an orchestrator and approval-gated email over the IDX Exchange datasets.",
   configSchema: {
     type: "object",
     additionalProperties: false,
@@ -533,6 +800,8 @@ const plugin = {
   },
   register(api: PluginApi) {
     loadProjectEnv(api);
+    // Week 11 email stores and transport, created lazily so tests and startup don't touch MySQL or SMTP.
+    const deps = () => defaultEmailDeps();
     api.registerTool((ctx) => propertySearchTool(ctx), {
       name: "idx_property_search",
     });
@@ -548,9 +817,19 @@ const plugin = {
     api.registerTool(() => knowledgeTool(), {
       name: "idx_knowledge",
     });
-    api.registerTool((ctx) => assistantTool(ctx), {
+    api.registerTool((ctx) => assistantTool(ctx, deps, getTransport), {
       name: "idx_assistant",
     });
+    // Week 11: email.
+    api.registerTool((ctx) => emailDraftTool(ctx, deps, getTransport), { name: "idx_email_draft" });
+    api.registerTool((ctx) => emailSendTool(ctx, deps, getTransport), { name: "idx_email_send" });
+    api.registerTool((ctx) => emailDiscardTool(ctx, deps), { name: "idx_email_discard" });
+    if (api.on) {
+      api.on("before_tool_call", (event, ctx) => emailApprovalGate(event, ctx, deps()));
+      api.on("before_prompt_build", (event, ctx) => emailTurnHint(event, ctx, deps()));
+    } else {
+      console.warn("[idx-exchange] this OpenClaw has no plugin hooks: idx_email_send will refuse every send (no approval gate).");
+    }
   },
 };
 

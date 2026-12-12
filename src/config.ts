@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -98,7 +99,34 @@ export const config = {
       requestsPerDay: num("EMBED_RPD", 1_000),
     };
   },
+  get email() {
+    // Week 11. With EMAIL_USER + EMAIL_PASSWORD (a Gmail App Password) approved emails go out
+    // through Gmail; without them they are written to the outbox folder as .eml files.
+    const transport = (get("EMAIL_TRANSPORT") || "auto").toLowerCase();
+    if (transport !== "auto" && transport !== "gmail" && transport !== "outbox") {
+      throw new Error(`EMAIL_TRANSPORT must be "auto", "gmail" or "outbox", got "${transport}"`);
+    }
+    const user = get("EMAIL_USER") ?? null;
+    const repoRoot = loadedEnvPath ? dirname(loadedEnvPath) : process.cwd();
+    return {
+      transport: transport as "auto" | "gmail" | "outbox",
+      user,
+      from: get("EMAIL_FROM") ?? user ?? "IDX Exchange assistant <idx-assistant@localhost>",
+      outboxDir: get("EMAIL_OUTBOX_DIR") ?? join(repoRoot, "outbox"),
+      dailyLimit: num("EMAIL_DAILY_LIMIT", 20), // sends per user per 24 hours
+      draftTtlMinutes: num("EMAIL_DRAFT_TTL_MIN", 60), // a draft must be approved within this
+    };
+  },
 };
+
+/**
+ * The email password is only ever read here, by the transport. It is never
+ * part of `config`, so it can't end up in a log line that prints settings.
+ */
+export function emailPassword(): string | null {
+  const v = fileEnv.EMAIL_PASSWORD ?? process.env.EMAIL_PASSWORD;
+  return v ? v.replace(/\s+/g, "") : null; // Google shows App Passwords in groups of four
+}
 
 export function requireGeminiKey(): string {
   const key = get("GEMINI_API_KEY");

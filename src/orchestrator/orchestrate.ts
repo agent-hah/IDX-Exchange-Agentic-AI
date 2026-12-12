@@ -1,3 +1,4 @@
+import { emailAgent } from "../agents/email/agent.ts";
 import { knowledgeAgent } from "../agents/knowledge/agent.ts";
 import { marketStatsAgent } from "../agents/marketStats/agent.ts";
 import { extractCity as marketCity } from "../agents/marketStats/parser.ts";
@@ -28,6 +29,7 @@ export const AGENTS: Record<TaskIntent, AgentFn> = {
   semantic_search: (text, userId, { city }) => semanticSearchAgent(text, userId, city ? { city } : {}),
   recommendation: (text, userId) => recommendationAgent(text, userId),
   knowledge: (text) => knowledgeAgent(text),
+  email: (text, userId, { city }) => emailAgent(text, userId, city ? { city } : {}), // drafts only (Week 11)
 };
 
 const LABELS: Record<TaskIntent, string> = {
@@ -36,6 +38,7 @@ const LABELS: Record<TaskIntent, string> = {
   semantic_search: "🔎 *Listings that match the description*",
   recommendation: "🏡 *Similar listings*",
   knowledge: "📚 *Definitions*",
+  email: "📧 *Email*",
 };
 
 export interface OrchestratedPart {
@@ -55,8 +58,13 @@ export function cityIn(text: string): string | undefined {
   return marketCity(text) ?? searchCity(text) ?? undefined;
 }
 
-/** One status for the whole reply: any answer counts as success; all-failed is an error. */
+/**
+ * One status for the whole reply: a waiting email draft comes first (so the model
+ * shows the preview and waits for approval), then any answer counts as success;
+ * all-failed is an error.
+ */
 export function combinedStatus(statuses: AgentStatus[]): AgentStatus {
+  if (statuses.includes("pending_approval")) return "pending_approval";
   if (statuses.includes("success")) return "success";
   if (statuses.includes("needs_input")) return "needs_input";
   if (statuses.every((s) => s === "error")) return "error";

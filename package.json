@@ -8,6 +8,7 @@
     "test:semantic": "node --test test/integration/semanticSearch.test.ts",
     "test:rag": "node --test test/integration/knowledge.test.ts",
     "test:whatsapp": "node --test test/integration/whatsapp.test.ts",
+    "test:email": "node --test --test-concurrency=1 test/integration/email.test.ts",
     "typecheck": "tsc --noEmit",
     "embed:listings": "node src/scripts/buildListingEmbeddings.ts",
     "index:knowledge": "node src/scripts/buildKnowledgeIndex.ts",
@@ -17,10 +18,12 @@
   "devDependencies": {
     "@types/node": "^26.6.5",
     "ts-node": "^10.9.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "@types/nodemailer": "^8.0.2"
   },
   "dependencies": {
     "dotenv": "^18.0.9",
-    "mysql2": "^3.24.6"
+    "mysql2": "^3.24.6",
+    "nodemailer": "^10.6.6"
   }
 }

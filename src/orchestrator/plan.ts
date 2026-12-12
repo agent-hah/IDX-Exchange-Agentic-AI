@@ -1,3 +1,4 @@
+import { isEmailRequest } from "../agents/email/intent.ts";
 import { isKnowledgeQuestion } from "../agents/knowledge/intent.ts";
 import { isMarketQuestion } from "../agents/marketStats/parser.ts";
 import { isRecommendationQuery } from "../agents/recommendation/intent.ts";
@@ -32,7 +33,7 @@ export const MAX_TASKS = 3;
 // A new request starts after a sentence break, or after "and/also/plus/then"
 // when the next word starts a request. "homes with a pool and a view" doesn't split.
 const CLAUSE_BREAK =
-  /(?<=[.?!;])\s+|,?\s+(?:and|also|plus|then)\s+(?=(?:also\s+)?(?:tell|show|find|give|let|what|what's|how|is|are|whether|search|list|explain|define|compare|any)\b)/i;
+  /(?<=[.?!;])\s+|,?\s+(?:and|also|plus|then)\s+(?=(?:also\s+)?(?:tell|show|find|give|let|what|what's|how|is|are|whether|search|list|explain|define|compare|any|email|e-mail|send|save)\b)/i;
 
 export function splitClauses(message: string): string[] {
   return message
@@ -50,6 +51,7 @@ const SEARCH =
  * or null when the clause has no signal of its own.
  */
 export function classify(clause: string): TaskIntent | null {
+  if (isEmailRequest(clause)) return "email"; // Week 11, first: "email me the market report" is an email, not a market question
   if (isKnowledgeQuestion(clause)) return "knowledge"; // before market: "What does DOM mean?"
   if (isMarketQuestion(clause)) return "market_stats";
   if (isRecommendationQuery(clause)) return "recommendation";

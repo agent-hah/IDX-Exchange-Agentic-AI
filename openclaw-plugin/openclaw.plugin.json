@@ -1,7 +1,7 @@
 {
   "id": "idx-exchange",
   "name": "IDX Exchange Real Estate",
-  "description": "California MLS property search, market statistics, semantic search, recommendations, a real estate knowledge base and an orchestrator over the IDX Exchange datasets.",
+  "description": "California MLS property search, market statistics, semantic search, recommendations, a real estate knowledge base, an orchestrator and approval-gated email over the IDX Exchange datasets.",
   "categories": [
     "other"
   ],
@@ -12,7 +12,10 @@
       "idx_semantic_search",
       "idx_recommend",
       "idx_knowledge",
-      "idx_assistant"
+      "idx_assistant",
+      "idx_email_draft",
+      "idx_email_send",
+      "idx_email_discard"
     ]
   },
   "activation": {

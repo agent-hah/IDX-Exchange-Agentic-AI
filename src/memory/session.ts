@@ -1,3 +1,4 @@
+import type { EmailKind } from "../agents/email/types.ts";
 import type { PropertyFilters } from "../agents/propertySearch/parser.ts";
 
 /**
@@ -6,10 +7,16 @@ import type { PropertyFilters } from "../agents/propertySearch/parser.ts";
  *
  * Writers: propertySearch (filters), semanticSearch (lastResults, city).
  * Readers: all agents (city as a fallback location).
+ * Week 11: the email agent reads the search filters (for alerts) and lastResults
+ * ("email me #2"), and writes email / pendingEmail.
  */
 export interface UserSession extends Partial<PropertyFilters> {
   lastResults?: unknown[];
   conversationStep: number;
+  /** Week 11: the address the user last asked to email, reused for "email me…". */
+  email?: string;
+  /** Week 11: an email request waiting for an address ("what email should I use?"). */
+  pendingEmail?: { kind: EmailKind | null; text: string } | undefined;
 }
 
 const sessions = new Map<string, UserSession>();

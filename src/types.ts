@@ -10,6 +10,7 @@ export type AgentIntent =
   | "semantic_search"
   | "recommendation"
   | "knowledge"
+  | "email" // Week 11: email drafts (never sent without approval)
   | "mixed" // Week 9: the orchestrator combined several agents' replies
   | "help"; // Week 10: the WhatsApp help menu
 
@@ -18,6 +19,7 @@ export type AgentStatus =
   | "needs_input" // asked the user a follow-up question
   | "empty" // query ran, nothing matched
   | "not_ready" // a prerequisite is missing (e.g. no embeddings yet)
+  | "pending_approval" // Week 11: an email draft is waiting for the user's approval
   | "error";
 
 export interface AgentResult<D = unknown> {

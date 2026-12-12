@@ -6,3 +6,6 @@ node_modules/
 # Week 8: downloaded originals and generated knowledge files (rebuild with npm run convert:trestle / index:knowledge)
 knowledge/raw/
 knowledge/generated/
+
+# Week 11: approved emails written locally (.eml) and template previews
+outbox/

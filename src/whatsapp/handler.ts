@@ -24,6 +24,7 @@ export const HELP_TEXT = [
   "🏡 *Similar homes*: \"more like #2\" after a search",
   "📈 *Market stats*: \"Is now a good time to buy in San Diego?\"",
   "📚 *Real estate terms*: \"What does DOM mean?\"",
+  "📧 *Email*: \"Email me the weekly market report for Irvine\" (you approve before it's sent)",
   "",
   "You can ask for two things at once, e.g. \"Find homes in Pasadena and tell me whether prices are rising\". Send *start over* to clear your search.",
 ].join("\n");

@@ -20,7 +20,8 @@ An OpenClaw-based multi-agent assistant that answers real estate questions over 
 | 8 | RAG knowledge assistant | Done ([proof](#week-8-rag-knowledge-assistant)) |
 | 9 | Multi-agent orchestration | Done ([proof](#week-9-multi-agent-orchestration)) |
 | 10 | WhatsApp integration layer | Done ([proof](#week-10-whatsapp-integration-layer)) |
-| 11–12 | Email agent, capstone | Upcoming |
+| 11 | Email agents & safety guardrails | Done ([proof](#week-11-email-agents--safety-guardrails)) |
+| 12 | Capstone demo | Upcoming |
 
 See [architecture_documentation.md](architecture_documentation.md) for how the pieces fit together and a file-by-file code map.
 
@@ -95,8 +96,9 @@ MYSQL_USER=root
 MYSQL_PASSWORD=your_mysql_password
 MYSQL_DATABASE=idx_exchange
 
+# Week 11 email. Leave these empty to keep approved emails on this computer (./outbox/*.eml).
 EMAIL_USER=your_email@gmail.com
-EMAIL_PASSWORD=your_gmail_app_password   # a Gmail app password, not your login password
+EMAIL_PASSWORD=abcd efgh ijkl mnop   # a Gmail App Password, not your login password
 
 # Optional: pin the end of market-stats windows (YYYY-MM-DD).
 # MARKET_ANCHOR_DATE=2026-09-17
@@ -113,6 +115,8 @@ EMBED_PROVIDER=ollama
 ```
 
 `.env` is git-ignored. Never commit it.
+
+**Gmail App Password (Week 11, optional, free).** Gmail doesn't accept your normal password from apps. Turn on 2-Step Verification for the Google account, then create an App Password at https://myaccount.google.com/apppasswords and paste the 16 characters into `EMAIL_PASSWORD` (spaces are fine). Without it, approved emails are written to `outbox/` as `.eml` files, which open in Mail exactly as they'd arrive.
 
 ### 5. Link WhatsApp
 
@@ -171,6 +175,22 @@ open -e ~/.openclaw/workspace/coordinator/AGENTS.md     # add the section below
 You are the IDX Exchange home assistant for California real estate on WhatsApp.
 For greetings ("hi", "hello"), "what can you do?", "help" and "start over", call `idx_assistant` with the user's message and send its reply.
 Never describe yourself as a Chief of Staff or offer unrelated help.
+```
+
+Turn on email approvals (Week 11). Every email the agent sends needs your approval in WhatsApp. This routes OpenClaw's approval prompts back to the chat they came from, where you answer with a 👍 or 👎 reaction:
+
+```bash
+openclaw config set approvals.plugin '{"enabled": true, "mode": "session"}' --strict-json
+openclaw gateway restart
+```
+
+Without it, OpenClaw still asks in the chat but you have to type the `/approve <id> allow-once` command it shows. If no approval route is available at all, the send is blocked; it never goes out unapproved.
+
+Let the plugin see your current message (Week 11). When you answer a draft with just "Send" or "cancel", the plugin tells the model which email tool to call for that turn. Small models otherwise sometimes reply with chat text instead. OpenClaw requires this permission for plugins that read conversation turns:
+
+```bash
+openclaw config set plugins.entries.idx-exchange.hooks.allowConversationAccess true --strict-json
+openclaw plugins reload idx-exchange --accept-capabilities
 ```
 
 Check it end to end:
@@ -233,10 +253,11 @@ npm run test:db         # Weeks 2–5, 7 and 9 against MySQL
 npm run test:semantic   # Week 6 against MySQL + embeddings (needs some embedded listings)
 npm run test:rag        # Week 8 against MySQL + embeddings (needs the knowledge index)
 npm run test:whatsapp   # Week 10: a scripted WhatsApp conversation, printed as a transcript
+npm run test:email      # Week 11: drafts real emails, approves and "sends" them to a temporary outbox
 npm run typecheck
 ```
 
-Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"* For Week 9, send a mixed request: *"Find me affordable homes in Pasadena and tell me whether prices are rising."* For Week 10, send `/new`, then *"Hi"* (the help menu), a search, and *"start over"*.
+Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"* For Week 9, send a mixed request: *"Find me affordable homes in Pasadena and tell me whether prices are rising."* For Week 10, send `/new`, then *"Hi"* (the help menu), a search, and *"start over"*. For Week 11, send *"Email me the weekly market report for Irvine at you@example.com"*, then *"send it"*, and approve it with 👍.
 
 ---
 
@@ -244,11 +265,12 @@ Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine
 
 | Command | What it does |
 |---|---|
-| `npm test` | Unit tests (`test/unit/`, no database or API key): Week 2 and Week 5 parsers, Week 6 routing, vector math and listing text, shared SQL/formatting helpers, and a guard that the embedded text hasn't changed |
+| `npm test` | Unit tests (`test/unit/`, no database or API key): Week 2 and Week 5 parsers, Week 6 routing, vector math and listing text, shared SQL/formatting helpers, a guard that the embedded text hasn't changed, and the Week 11 email safety guardrail suite |
 | `npm run test:db` | Integration tests against MySQL (`test/integration/`): multi-turn search, filters and the 50-row cap, market reports and SQL sanity checks, recommendations, the orchestrator's mixed requests, routing |
 | `npm run test:semantic` | Week 6 against MySQL + the embedding provider: semantic queries, ordering, hard filters, self-retrieval, routing |
 | `npm run test:rag` | Week 8 against MySQL + the embedding provider: the three handbook questions, a legacy field name, source citations, routing |
 | `npm run test:whatsapp` | Week 10 against MySQL + the embedding provider: a scripted WhatsApp conversation (help menu, search, "more like #2", market, knowledge, a mixed request, start over). Checks every reply's WhatsApp formatting and length, and prints the transcript |
+| `npm run test:email` | Week 11 against MySQL: fills the weekly market report and property summary templates, drafts a summary, a listing alert and a market report through WhatsApp messages, approves and "sends" them to a temporary outbox (never Gmail), checks a sent draft can't be resent and the next alert skips listings already sent. Writes HTML previews to `outbox/previews/` |
 | `npm run export:market` | Writes Markdown market summaries to `docs/market_reports/` (Week 8 RAG source). Pass city names to override the default list: `npm run export:market -- Irvine "San Diego"` |
 | `npm run convert:trestle` | Week 8: converts the downloaded Trestle Property field page (`knowledge/raw/trestle_property.html`) to Markdown |
 | `npm run index:knowledge` | Week 8: writes the live column list, chunks every knowledge document, embeds new/changed chunks into `knowledge_chunks`, removes stale ones. Flags: `--dry-run`, `--force`, `--no-live-schema` |
@@ -353,6 +375,45 @@ Week 6 started on Gemini's embedding API, but its free tier allows only ~1,000 e
 
 <img src="docs/images/week10-whatsapp-cards.png" alt="WhatsApp: 'Hi' returns the IDX Exchange help menu; '3-bedroom homes in Irvine under 1.5M' returns five Irvine listing cards with price, beds/baths, size, type, days on market and photo count" width="640">
 
+### Week 11: Email agents & safety guardrails
+
+`src/agents/email/` adds the handbook's four email workflows, with a draft-then-approve flow: **no email is ever sent without your explicit approval.**
+- **Emails:**
+  - **Weekly market report** for a city, from `california_sold`: this week's closings vs. the week before, the last 12 months, the monthly median trend, recent closings, and the buyer's/seller's market read.
+  - **New-listing alerts:** saves your current search and emails matching active listings. The next alert skips listings it already sent.
+  - **Property summary** of a listing you saw: photos, facts, price per sqft, and a price check against comparable sales.
+  - **Recommendation digest:** the Week 7 similar homes, with match scores and comp checks.
+- **Step 1, draft:** *"Email me the weekly market report for Irvine at you@example.com"* builds the email and stores it as a draft. WhatsApp shows a preview marked *not sent yet*. The agent never asks for an address it wasn't given, and reuses the one you gave earlier in the chat.
+- **Step 2, approve:** reply *"send it"*. OpenClaw then pauses and asks you to approve that exact email (recipient and subject), and you answer with 👍 or 👎. Only 👍 sends it. *"cancel"* discards the draft.
+- **Guardrails, enforced in code, not just in the prompt:**
+  - The send tool refuses unless your 👍 came through for that exact draft. On approval, OpenClaw hands the tool a one-time secret token the approval step created; the model never sees it. The token is stored only as a hash, works once, expires after 6 minutes, and is tied to the recipient and content.
+  - Each draft can be sent once, by the conversation that created it, within 60 minutes.
+  - At most 20 sends per conversation per day.
+  - Only one plain recipient address, so no header injection.
+  - Everything from the database is HTML-escaped.
+  - At most 10 listings per email (queries stay at 50 rows).
+  - The password is never logged or shown, even inside an SMTP error.
+- **Delivery:** through Gmail with an App Password. Without one, approved emails are written to `outbox/` as `.eml` files.
+- **Tests:**
+  - The safety guardrail suite (`test/unit/emailSafety.test.ts`, 28 tests) checks each handbook rule:
+    - nothing is sent without approval, or when the approval is denied, expired, for another draft, or for changed content
+    - no double sends
+    - no credentials in errors
+    - the approval gate itself
+  - `npm run test:email` runs the whole flow against MySQL.
+
+**On WhatsApp:** *"Email me the weekly market report for Irvine at …"* returns the draft, marked *not sent yet*. A single *"Send"*, capitalized the way a phone types it, brings up OpenClaw's approval prompt with the recipient and subject, and only Allow Once or Deny. After 👍, the email went out through Gmail. It arrived with the full report: this week vs. last, the period's stats, the monthly median table and recent closings.
+
+<img src="docs/images/week11-whatsapp-email-draft.png" alt="WhatsApp: 'Email me the weekly market report for Irvine' returns an email draft preview marked not sent yet, with the report's numbers" width="640">
+
+<img src="docs/images/week11-whatsapp-email-approval.png" alt="WhatsApp: after 'Send', OpenClaw shows 'Plugin approval required' for idx_email_send with the recipient and subject; a 👍 reaction approves it once and the assistant confirms it was sent via Gmail" width="640">
+
+In this run the first *"Send"* got a second "would you like me to send it?" from the model. Two fixes followed:
+- A "send" message (any capitalization) that reaches `idx_assistant` or `idx_email_draft` while a draft is waiting now brings up the same approval prompt.
+- When the model didn't call any tool at all, the cause was Flash Lite answering "Send" with chat text. A `before_prompt_build` hook now catches a bare "Send" / "cancel" while a draft is waiting: it tells the model to call `idx_email_send` and narrows that turn's tools to the two email decisions.
+
+The 👍 is still what actually sends.
+
 ---
 
 ## Repository structure
@@ -362,6 +423,17 @@ src/
   index.ts                route(text, userId) → the Week 9 orchestrator
   config.ts               All environment settings (reads .env once)
   types.ts                AgentResult: the shape every agent returns
+  agents/email/           Week 11 (drafts, approval-gated sending)
+    agent.ts                emailAgent(): recipient, which email, compose, draft + preview (never sends)
+    intent.ts               "email me…", "save this search", "send it", "cancel"
+    compose.ts              MySQL data for each email (≤ 50-row queries)
+    templates.ts            the four email templates (HTML + plain text)
+    html.ts                 escaping, safe URLs, photo parsing, layout
+    send.ts                 draftEmail() / sendApprovedEmail() with every send-time check
+    approval.ts             one-time approval tokens (created by the approval gate, checked at send time)
+    guard.ts                recipient, content, rate-limit and redaction rules
+    store.ts                email_drafts + saved_searches tables (and in-memory versions for tests)
+    transport.ts            Gmail (nodemailer) or the local outbox
   whatsapp/               Week 10
     handler.ts              onWhatsAppMessage(): help menu, start over, formatting, friendly errors
     format.ts               WhatsApp formatting, length cap, listing cards
@@ -468,6 +540,13 @@ The handbook describes `california_sold` as covering 2021–2025. The copy used 
 - **"Hi" gets a generic greeting (e.g. "I'm your Chief of Staff…") instead of the help menu**: the model is answering from the agent's workspace persona instead of calling `idx_assistant`. Update `IDENTITY.md` and `AGENTS.md` in `~/.openclaw/workspace/coordinator/` (setup step 6), then send `/new`.
 - **A listing reply arrives as one sentence ("Let me know if you'd like more details") with no cards**: the model summarized the tool result instead of sending it. Check that the plugin is current (`openclaw plugins reload idx-exchange --accept-capabilities`) so results carry the "copy it in full" guidance, then send `/new` and ask again.
 - **Bold text shows up as italics on WhatsApp**: OpenClaw reads the model's reply as Markdown, where `*text*` is italic. Tool results already use `**bold**`; if you add text, use `**bold**` too.
+- **Replying "Send" to a draft gets a chat reply instead of the approval prompt**: give the plugin conversation access (`plugins.entries.idx-exchange.hooks.allowConversationAccess true`, setup step 6) and reload it. Without it, OpenClaw doesn't run the hook that points the model at `idx_email_send`, and a small model may answer with text.
+- **"send it" doesn't bring up an approval prompt, or the send is "blocked"**: turn on plugin approvals (`approvals.plugin`, setup step 6) and restart the gateway. If OpenClaw shows an `/approve plugin:… allow-once` command instead of reactions, send that command. A blocked or denied send means nothing went out; ask again and approve it.
+- **The agent says an email was sent but nothing arrived**: check where it went. Without a Gmail App Password it's written to `outbox/` (the reply says so). With Gmail, check Spam and the Sent folder of `EMAIL_USER`.
+- **`Gmail refused the email: Invalid login` / `535`**: `EMAIL_PASSWORD` must be an App Password (2-Step Verification on, https://myaccount.google.com/apppasswords), not your Google password. Reload the plugin after editing `.env`.
+- **"That draft expired" / "belongs to a different conversation"**: drafts last 60 minutes (`EMAIL_DRAFT_TTL_MIN`) and only the chat that drafted one can send it. `/new` starts a new conversation, so draft again.
+- **`Cannot find package 'nodemailer'`**: run `npm install` in the repo (Week 11 added it).
+- **`openclaw plugins reload` fails with just "The CLI command failed"** (e.g. right after `openclaw config set plugins.entries.idx-exchange…`): the config change already reloads the plugin, and the two reloads collide. Run `openclaw gateway restart`, then `openclaw plugins inspect idx-exchange --runtime`. For the real error, add `--json` to the reload command.
 - **`openclaw doctor --fix` sits at "Stopped the managed Gateway for Doctor repair" with no new log lines**: press Ctrl-C, then `openclaw gateway restart`. Doctor unloads the gateway's LaunchAgent, and `restart` reloads it; `gateway start` alone reports "not loaded". If needed, `openclaw gateway install --force`.
 - **"Ollama isn't reachable at http://127.0.0.1:11434"**: Ollama isn't running. Open the Ollama app (or run `ollama serve`) and try again. Semantic search and knowledge questions need it on every request.
 - **"Ollama doesn't have the model … Run: ollama pull …"**: run the `ollama pull` command it shows.
