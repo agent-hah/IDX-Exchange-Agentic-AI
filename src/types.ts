@@ -10,7 +10,8 @@ export type AgentIntent =
   | "semantic_search"
   | "recommendation"
   | "knowledge"
-  | "mixed"; // Week 9: the orchestrator combined several agents' replies
+  | "mixed" // Week 9: the orchestrator combined several agents' replies
+  | "help"; // Week 10: the WhatsApp help menu
 
 export type AgentStatus =
   | "success" // answered with data

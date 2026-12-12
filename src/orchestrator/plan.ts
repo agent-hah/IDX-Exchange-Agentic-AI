@@ -20,7 +20,7 @@ import type { AgentIntent } from "../types.ts";
  */
 
 /** The agents the orchestrator can call ("mixed" is the orchestrator's own result). */
-export type TaskIntent = Exclude<AgentIntent, "mixed">;
+export type TaskIntent = Exclude<AgentIntent, "mixed" | "help">; // "help" is answered by the WhatsApp handler (Week 10)
 
 export interface Task {
   intent: TaskIntent;

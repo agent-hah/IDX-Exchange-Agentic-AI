@@ -26,7 +26,8 @@ import { semanticSearchAgent } from "../src/agents/semanticSearch/agent.ts";
 import type { HardFilters } from "../src/agents/semanticSearch/search.ts";
 import { recommendationAgent } from "../src/agents/recommendation/agent.ts";
 import { knowledgeAgent } from "../src/agents/knowledge/agent.ts";
-import { orchestrate } from "../src/orchestrator/orchestrate.ts";
+import { handleWhatsAppMessage } from "../src/whatsapp/handler.ts";
+import { formatForWhatsApp, forOpenClawMarkdown } from "../src/whatsapp/format.ts";
 import { clearSession } from "../src/memory/session.ts";
 import type { AgentResult } from "../src/types.ts";
 
@@ -120,7 +121,8 @@ export function sessionIdFor(ctx: ToolContext): string {
 
 const GUIDANCE: Record<AgentResult["status"], string> = {
   success:
-    "Answer the user from this result. You may shorten or reformat it for chat, but do not add listings, prices or statistics that are not in it.",
+    "The user has NOT seen this text yet. Your reply must contain the full text below, copied exactly: every listing card, emoji label, number and line break. " +
+    "You may add one short sentence before or after it. Do not summarize, shorten or reformat it, and do not add listings, prices or statistics that are not in it.",
   needs_input:
     "The search needs more information. Ask the user this follow-up question, then call the same tool again with their answer.",
   empty:
@@ -143,7 +145,7 @@ const KNOWLEDGE_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
 /** Week 9: an orchestrated reply combines several agents' answers, each under its own heading. */
 const MIXED_GUIDANCE: Partial<Record<AgentResult["status"], string>> = {
   success:
-    "This reply combines answers from several IDX agents, one section per part of the user's message. Relay every section (you may shorten each for chat) " +
+    "This reply combines answers from several IDX agents, one section per part of the user's message. The user has NOT seen it yet: your reply must contain every section in full, copied exactly with its cards and emoji labels " +
     "without adding listings, prices or statistics that aren't in it. If a section asks a follow-up question, ask it. If a section says it couldn't be answered, " +
     "tell the user that part is temporarily unavailable. Definition sections: answer only from their passages and name the source.",
   needs_input:
@@ -161,7 +163,9 @@ export function toToolResult(r: AgentResult): ToolResult {
     content: [
       {
         type: "text",
-        text: `status: ${r.status}\n${guidance}\n---\n${r.response}`,
+        // Week 10: agent text is made WhatsApp-safe (tables, headings, links), then its *bold* is
+        // written as Markdown **bold**, because OpenClaw converts the model's Markdown reply for WhatsApp.
+        text: `status: ${r.status}\n${guidance}\n---\n${forOpenClawMarkdown(formatForWhatsApp(r.response))}`,
       },
     ],
     details: { status: r.status, intent: r.intent, data: r.data ?? null },
@@ -487,7 +491,8 @@ function assistantTool(ctx: ToolContext): AgentTool {
       "Single entry point to every IDX agent. Send the user's whole message: the orchestrator works out which agents it needs " +
       "(listings search, description search, market stats, similar homes, definitions), runs several in parallel when the message asks for more than one thing, " +
       "and returns one combined reply. Use it for mixed requests like 'find affordable homes in Pasadena and tell me whether prices are rising', " +
-      "or when unsure which tool fits. For a single request where you can fill in structured fields (budget, bedrooms, ZIP, result number), the specialist idx_* tool is better.",
+      "or when unsure which tool fits. Also use it for greetings and 'what can you do?' (it returns the help menu) and 'start over' (it clears the search). " +
+      "For a single request where you can fill in structured fields (budget, bedrooms, ZIP, result number), the specialist idx_* tool is better.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -504,7 +509,7 @@ function assistantTool(ctx: ToolContext): AgentTool {
       return safely("mixed", async () => {
         const userId = sessionIdFor(ctx);
         if (p.newSearch === true) clearSession(userId);
-        return orchestrate(String(p.message ?? ""), userId);
+        return handleWhatsAppMessage(String(p.message ?? ""), userId);
       });
     },
   };

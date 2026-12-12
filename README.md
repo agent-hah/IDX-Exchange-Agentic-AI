@@ -19,7 +19,8 @@ An OpenClaw-based multi-agent assistant that answers real estate questions over 
 | 7 | Recommendation engine | Done ([proof](#week-7-recommendation-engine)) |
 | 8 | RAG knowledge assistant | Done ([proof](#week-8-rag-knowledge-assistant)) |
 | 9 | Multi-agent orchestration | Done ([proof](#week-9-multi-agent-orchestration)) |
-| 10–12 | WhatsApp layer, email, capstone | Upcoming |
+| 10 | WhatsApp integration layer | Done ([proof](#week-10-whatsapp-integration-layer)) |
+| 11–12 | Email agent, capstone | Upcoming |
 
 See [architecture_documentation.md](architecture_documentation.md) for how the pieces fit together and a file-by-file code map.
 
@@ -158,6 +159,20 @@ openclaw config set channels.whatsapp.responsePrefix '""' --strict-json
 openclaw gateway restart
 ```
 
+Give the agent this assistant's identity (Week 10). OpenClaw injects the agent's workspace files into every prompt, and a fresh coordinator workspace describes a generic "Chief of Staff" persona, which answers greetings itself instead of calling the tools. Open the files and replace the persona:
+
+```bash
+open -e ~/.openclaw/workspace/coordinator/IDENTITY.md   # name: IDX Exchange home assistant
+open -e ~/.openclaw/workspace/coordinator/AGENTS.md     # add the section below
+```
+
+```markdown
+## IDX Exchange home assistant
+You are the IDX Exchange home assistant for California real estate on WhatsApp.
+For greetings ("hi", "hello"), "what can you do?", "help" and "start over", call `idx_assistant` with the user's message and send its reply.
+Never describe yourself as a Chief of Staff or offer unrelated help.
+```
+
 Check it end to end:
 
 ```bash
@@ -217,10 +232,11 @@ npm test                # unit tests: parsers, routing, vector math, formatting 
 npm run test:db         # Weeks 2–5, 7 and 9 against MySQL
 npm run test:semantic   # Week 6 against MySQL + embeddings (needs some embedded listings)
 npm run test:rag        # Week 8 against MySQL + embeddings (needs the knowledge index)
+npm run test:whatsapp   # Week 10: a scripted WhatsApp conversation, printed as a transcript
 npm run typecheck
 ```
 
-Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"* For Week 9, send a mixed request: *"Find me affordable homes in Pasadena and tell me whether prices are rising."*
+Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine"*, *"Is now a good time to buy in San Diego?"* or *"charming craftsman with mountain views and character"*. For Week 7, send `/new`, search (*"3-bedroom homes in Irvine under $1.5M"*), then reply *"more like #2"*. For Week 8, ask the handbook's questions: *"What does DOM mean?"*, *"What columns are in california_sold?"*, *"What is a list-to-close ratio?"* For Week 9, send a mixed request: *"Find me affordable homes in Pasadena and tell me whether prices are rising."* For Week 10, send `/new`, then *"Hi"* (the help menu), a search, and *"start over"*.
 
 ---
 
@@ -232,6 +248,7 @@ Then send a test message to the agent over WhatsApp, e.g. *"Find homes in Irvine
 | `npm run test:db` | Integration tests against MySQL (`test/integration/`): multi-turn search, filters and the 50-row cap, market reports and SQL sanity checks, recommendations, the orchestrator's mixed requests, routing |
 | `npm run test:semantic` | Week 6 against MySQL + the embedding provider: semantic queries, ordering, hard filters, self-retrieval, routing |
 | `npm run test:rag` | Week 8 against MySQL + the embedding provider: the three handbook questions, a legacy field name, source citations, routing |
+| `npm run test:whatsapp` | Week 10 against MySQL + the embedding provider: a scripted WhatsApp conversation (help menu, search, "more like #2", market, knowledge, a mixed request, start over). Checks every reply's WhatsApp formatting and length, and prints the transcript |
 | `npm run export:market` | Writes Markdown market summaries to `docs/market_reports/` (Week 8 RAG source). Pass city names to override the default list: `npm run export:market -- Irvine "San Diego"` |
 | `npm run convert:trestle` | Week 8: converts the downloaded Trestle Property field page (`knowledge/raw/trestle_property.html`) to Markdown |
 | `npm run index:knowledge` | Week 8: writes the live column list, chunks every knowledge document, embeds new/changed chunks into `knowledge_chunks`, removes stale ones. Flags: `--dry-run`, `--force`, `--no-live-schema` |
@@ -322,6 +339,20 @@ Week 6 started on Gemini's embedding API, but its free tier allows only ~1,000 e
 
 <img src="docs/images/week9-whatsapp-orchestrator.png" alt="WhatsApp: 'Find my affordable homes in Pasadena and tell me whether prices are rising' returns a Pasadena market snapshot and a budget question; then 'Under $1.3M' and '3 bedrooms' return Pasadena listings" width="640">
 
+### Week 10: WhatsApp integration layer
+
+`src/whatsapp/` is the handbook's `onWhatsAppMessage()`: the layer between the WhatsApp channel and the orchestrator. OpenClaw already owns the channel itself (the WhatsApp connection, the typing indicator while a turn runs, and splitting long messages), so this layer adds what is specific to this assistant.
+- **Help menu and start over:** "hi", "hello", "help", "menu" or "what can you do?" (any capitalization) returns a menu of what the assistant can do, with an example for each agent. "start over", "new search", "reset" or "clear" clears the user's search.
+- **WhatsApp formatting:** every reply passes through `formatForWhatsApp()`. Markdown tables become bullet lines, headings and `**bold**` become WhatsApp `*bold*`, links become "text (url)", and rules and extra blank lines are removed. Replies over 3,500 characters are cut at a paragraph or line break, with a note offering more detail.
+- **Listing cards:** each result is a three-line card with emoji labels: address; price, beds/baths, size and type; days on market and photo count.
+- **Errors:** an exception becomes *"Sorry, I hit an issue. Please try again."* instead of a failed reply.
+- **Through OpenClaw's model:** the reply reaches WhatsApp through OpenClaw's model, which writes Markdown that OpenClaw converts to WhatsApp formatting. Two fixes made the cards arrive intact. The tool result now tells the model the user hasn't seen the text yet and must receive it in full, copied exactly; with the earlier "send it as is" wording, Flash Lite sent only a closing sentence. And `forOpenClawMarkdown()` turns our `*bold*` into Markdown `**bold**` before the model sees it, since OpenClaw would otherwise turn `*text*` into italics.
+- **Persona:** the coordinator's workspace files described a generic "Chief of Staff", which answered "Hi" itself. They now describe this assistant and send greetings to the tool (setup step 6).
+
+**On WhatsApp:** "Hi" returns the help menu with bold labels, and "3-bedroom homes in Irvine under 1.5M" returns the filters applied and five listing cards, relayed in full.
+
+<img src="docs/images/week10-whatsapp-cards.png" alt="WhatsApp: 'Hi' returns the IDX Exchange help menu; '3-bedroom homes in Irvine under 1.5M' returns five Irvine listing cards with price, beds/baths, size, type, days on market and photo count" width="640">
+
 ---
 
 ## Repository structure
@@ -331,6 +362,9 @@ src/
   index.ts                route(text, userId) → the Week 9 orchestrator
   config.ts               All environment settings (reads .env once)
   types.ts                AgentResult: the shape every agent returns
+  whatsapp/               Week 10
+    handler.ts              onWhatsAppMessage(): help menu, start over, formatting, friendly errors
+    format.ts               WhatsApp formatting, length cap, listing cards
   orchestrator/           Week 9
     plan.ts                 split a message into clauses, pick the agent for each
     orchestrate.ts          run the agents in parallel, share the city, merge replies
@@ -431,6 +465,9 @@ The handbook describes `california_sold` as covering 2021–2025. The copy used 
 - **Knowledge questions say "the knowledge base isn't indexed yet"**: run `npm run index:knowledge` (see setup step 8).
 - **WhatsApp stops replying, and `openclaw channels status` shows `ENOTFOUND web.whatsapp.com` … stopped**: the network dropped (e.g. sleep or a Wi-Fi change) and the channel didn't reconnect. Run `openclaw gateway restart`. If it keeps failing, check `nslookup web.whatsapp.com`; some networks block WhatsApp.
 - **WhatsApp replies with a Gemini `429 … RESOURCE_EXHAUSTED` error even for one short message**: check `openclaw sessions list` for a session with a huge token count. Here it was `agent:coordinator:main`, the old shared session from before per-chat sessions (281K tokens, 5,187 messages). OpenClaw kept sending it to Gemini: it tried to compact it on every gateway restart (a ~250K-token request that can never fit the free tier's 250K tokens per minute) and ran a heartbeat on it every 30 minutes, using up the quota so the next real message got a 429. Fix: open the dashboard (http://127.0.0.1:18789/), select the coordinator agent, open **Home** (its main session) and send `/reset`; turn off the heartbeat with `openclaw config set agents.defaults.heartbeat.every '"0m"' --strict-json`. A normal WhatsApp turn is ~14K tokens (`/context detail` shows the breakdown). If it's a one-off, wait a minute and send the message once.
+- **"Hi" gets a generic greeting (e.g. "I'm your Chief of Staff…") instead of the help menu**: the model is answering from the agent's workspace persona instead of calling `idx_assistant`. Update `IDENTITY.md` and `AGENTS.md` in `~/.openclaw/workspace/coordinator/` (setup step 6), then send `/new`.
+- **A listing reply arrives as one sentence ("Let me know if you'd like more details") with no cards**: the model summarized the tool result instead of sending it. Check that the plugin is current (`openclaw plugins reload idx-exchange --accept-capabilities`) so results carry the "copy it in full" guidance, then send `/new` and ask again.
+- **Bold text shows up as italics on WhatsApp**: OpenClaw reads the model's reply as Markdown, where `*text*` is italic. Tool results already use `**bold**`; if you add text, use `**bold**` too.
 - **`openclaw doctor --fix` sits at "Stopped the managed Gateway for Doctor repair" with no new log lines**: press Ctrl-C, then `openclaw gateway restart`. Doctor unloads the gateway's LaunchAgent, and `restart` reloads it; `gateway start` alone reports "not loaded". If needed, `openclaw gateway install --force`.
 - **"Ollama isn't reachable at http://127.0.0.1:11434"**: Ollama isn't running. Open the Ollama app (or run `ollama serve`) and try again. Semantic search and knowledge questions need it on every request.
 - **"Ollama doesn't have the model … Run: ollama pull …"**: run the `ollama pull` command it shows.

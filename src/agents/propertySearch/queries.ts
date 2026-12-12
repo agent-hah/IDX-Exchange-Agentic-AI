@@ -15,6 +15,7 @@ export interface ListingRow {
   sqft: number;
   type: string;
   DaysOnMarket: number;
+  PhotoCount?: number | null;
 }
 
 export async function searchActiveListings(filters: Partial<PropertyFilters>, page = 1, limit = 10) {

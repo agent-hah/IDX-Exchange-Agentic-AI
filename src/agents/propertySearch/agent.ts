@@ -1,6 +1,7 @@
 import { getSession, updateSession } from "../../memory/session.ts";
 import type { AgentResult } from "../../types.ts";
 import { fmtPrice, typeLabel } from "../../utils/format.ts";
+import { listingCard } from "../../whatsapp/format.ts";
 import { parsePropertyQuery, type PropertyFilters } from "./parser.ts";
 import { searchActiveListings, type ListingRow } from "./queries.ts";
 
@@ -32,15 +33,7 @@ export function describeFilters(f: Partial<PropertyFilters>): string {
 }
 
 function formatCards(listings: ListingRow[]): string {
-  return listings
-    .map(({ L_Address, L_City, price, beds, baths, sqft, type, DaysOnMarket }) =>
-      [
-        `*${L_Address}, ${L_City}*`,
-        `${fmtPrice(price)} | ${beds || 0}bd / ${baths || 0}ba | ${sqft || 0} sqft${type ? ` | ${typeLabel(type)}` : ""}`,
-        `🗓 ${DaysOnMarket || 0} days on market`,
-      ].join("\n"),
-    )
-    .join("\n\n---\n\n");
+  return listings.map((l, i) => listingCard(l, i + 1)).join("\n\n");
 }
 
 /**

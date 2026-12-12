@@ -16,6 +16,7 @@ Use the IDX Exchange tools for any question about California homes for sale or t
 | Market conditions: prices, price per sq ft, days on market, list-to-close, trends, "is now a good time to buy/sell" | `idx_market_stats` |
 | Homes similar to one they saw ("more like #2", "similar to 59 Fox Hollow") | `idx_recommend` |
 | Several things in one message ("find homes in Pasadena and tell me if prices are rising", "what does HOA mean? also show me condos in Irvine"), or you're unsure which tool fits | `idx_assistant` |
+| A greeting or "what can you do?" (show the help menu it returns), or "start over" | `idx_assistant` |
 | What a real estate term or MLS field means, or what's in the data ("what does DOM mean?", "what is a list-to-close ratio?", "what columns are in california_sold?") | `idx_knowledge` |
 
 `idx_knowledge` explains concepts; `idx_market_stats` gives a place's actual numbers. "What is a list-to-close ratio?" → `idx_knowledge`; "what's the list-to-close ratio in Irvine?" → `idx_market_stats`.
@@ -35,6 +36,7 @@ Use the IDX Exchange tools for any question about California homes for sale or t
 
 - Answer from the tool result. You can shorten or reformat it for chat, but keep addresses, prices and numbers exactly as returned, and don't add listings or statistics that aren't in it.
 - For listings, keep each listing's type (House / Condo / Townhome) and state the filters the search used (the part in parentheses), so the user can see what was searched.
+- Replies are for WhatsApp: keep the listing cards' layout and emoji labels, use **bold** (OpenClaw turns it into WhatsApp bold; single asterisks become italics), and don't add Markdown tables or headings.
 - For `idx_assistant`, relay every section of the combined reply (shortened if needed), and ask any follow-up question a section contains.
 - For `idx_knowledge`, answer only from the returned passages, briefly and in your own words, and end with a short "Source:" line. If the passages don't cover the question, say so instead of answering from general knowledge.
 - If a tool reports an error, say the MLS data is temporarily unavailable; don't guess.

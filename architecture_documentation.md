@@ -73,7 +73,7 @@ The system connects to a local MySQL schema.
 * **`rets_property`:** The active listing database containing 130+ fields, used for live search and discovery. It features a `FULLTEXT` index on listing remarks to support semantic vector search.
 * **`california_sold`:** The historical comps table containing 46 fields, utilized for market analytics, trend validation, and price modeling.
 
-See [Section 13](#13-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
+See [Section 14](#14-data-notes) for what the local copy of the data actually contains. Week 6 adds a third table, `listing_embeddings` ([Section 7](#7-week-6-embeddings--semantic-search)), and Week 8 a fourth, `knowledge_chunks` ([Section 9](#9-week-8-rag-knowledge-assistant)).
 
 ---
 
@@ -83,7 +83,7 @@ At a high level, OpenClaw takes the user's request from a conversation channel t
 
 ---
 
-## 5. Current Implementation (Weeks 2–9)
+## 5. Current Implementation (Weeks 2–10)
 
 Sections 1–4 describe the target design. This section describes what is built today.
 
@@ -93,8 +93,11 @@ Sections 1–4 describe the target design. This section describes what is built 
 message text + userId
       │
       ▼
+WhatsApp: idx_assistant ──► handleWhatsAppMessage()                       (Week 10, Section 11)
+      │  help menu / start over answered here; everything else ↓; reply formatted for WhatsApp
+      ▼
 src/index.ts  route(text, userId) ──► orchestrate()                      (Week 9, Section 10)
-      │  in OpenClaw: the idx_assistant tool, or the model calls a specialist tool directly
+      │  (in OpenClaw, the model can also call a specialist tool directly)
       ▼
 planTasks(): split into clauses, classify each (first match wins)
       │
@@ -115,7 +118,7 @@ planTasks(): split into clauses, classify each (first match wins)
 AgentResult { status, intent, response, data? }
 ```
 
-In OpenClaw, the model either sends the whole message to the orchestrator (`idx_assistant`) or calls a specialist tool directly when it can fill in structured details (see [Section 11](#11-openclaw-integration)). `route()` is the same orchestrator, for tests and local scripts.
+In OpenClaw, the model either sends the whole message to the orchestrator (`idx_assistant`) or calls a specialist tool directly when it can fill in structured details (see [Section 12](#12-openclaw-integration)). `route()` is the same orchestrator, for tests and local scripts.
 
 Every agent lives in its own folder under `src/agents/` and follows the same three layers: **parse** free text into a typed filter object (`parser.ts`), **query** MySQL with parameterized SQL (`queries.ts`), then **format** the result for WhatsApp (`agent.ts`). Every agent returns the same `AgentResult` type (`src/types.ts`):
 
@@ -133,6 +136,8 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | File | Week | Responsibility |
 |---|---|---|
 | `src/index.ts` | — | `route(text, userId)` → the orchestrator |
+| `src/whatsapp/handler.ts` | 10 | `handleWhatsAppMessage()`, `onWhatsAppMessage()`: help menu, start over, formatting, friendly errors |
+| `src/whatsapp/format.ts` | 10 | `formatForWhatsApp()`, `fitForWhatsApp()`, `listingCard()`, `forOpenClawMarkdown()`, `whatsAppIssues()` |
 | `src/orchestrator/plan.ts` | 9 | `splitClauses()`, `classify()`, `planTasks()` |
 | `src/orchestrator/orchestrate.ts` | 9 | `orchestrate()`, `AGENTS`, `cityIn()`, `combinedStatus()`, `combineResults()` |
 | `src/config.ts` | — | All environment settings, read once from `.env` |
@@ -170,11 +175,11 @@ Shared code lives outside the agent folders: `db/` (connection pool, and `listin
 | `src/scripts/convertTrestleDocs.ts` | 8 | Trestle Property field page → Markdown (`npm run convert:trestle`) |
 | `src/scripts/buildListingEmbeddings.ts` | 6 | Resumable indexer (`npm run embed:listings`) |
 | `src/scripts/exportMarketReports.ts` | 5→8 | Per-city Markdown summaries for RAG indexing |
-| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: five specialist tools plus `idx_assistant` (the orchestrator) |
+| `openclaw-plugin/index.ts` | — | OpenClaw tool plugin: five specialist tools plus `idx_assistant` (the WhatsApp handler → orchestrator) |
 | `openclaw-plugin/openclaw.plugin.json` | — | Plugin manifest: tool contracts, bundled skill |
 | `openclaw-plugin/skills/idx-real-estate/SKILL.md` | — | Instructions for OpenClaw's agent: which tool, how to answer |
 | `test/unit/*.test.ts` | — | `npm test`: no database or API key |
-| `test/integration/*.test.ts` | — | `npm run test:db`, `npm run test:semantic`, `npm run test:rag` |
+| `test/integration/*.test.ts` | — | `npm run test:db`, `npm run test:semantic`, `npm run test:rag`, `npm run test:whatsapp` |
 
 ### Sessions
 
@@ -452,7 +457,7 @@ For each recommendation: average close price per sqft of residential sales in th
 
 ### Proof (WhatsApp)
 
-After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 11](#11-openclaw-integration).)
+After `/new`: *"3-bedroom homes in Irvine under $1.5M"*, then *"more like #2"* returned five similar Irvine listings, each with a match score and comp verdict. (Screenshot taken before the reply prefix was turned off; see [Section 12](#12-openclaw-integration).)
 
 <img src="docs/images/week7-whatsapp-recommendations.png" alt="WhatsApp: Irvine search, then 'more like #2' with five scored, comp-checked recommendations" width="420">
 
@@ -607,7 +612,76 @@ The handbook's mixed request in one message: a Pasadena market snapshot ($1.29M 
 
 ---
 
-## 11. OpenClaw Integration
+## 11. Week 10: WhatsApp Integration Layer
+
+### Goal
+
+Handbook Week 10: connect the multi-agent system to WhatsApp with an `onWhatsAppMessage()` handler, WhatsApp-friendly formatting, and graceful errors. WhatsApp itself was already connected through OpenClaw ([Section 12](#12-openclaw-integration)), so this week is the layer between the channel and the orchestrator.
+
+### What OpenClaw already provides, and what this layer adds
+
+| Concern | Who handles it |
+|---|---|
+| WhatsApp connection, linked device, reconnects | OpenClaw channel |
+| Typing indicator while a turn runs | OpenClaw (`agents.defaults.typingMode`; instant in direct chats) |
+| Splitting long messages | OpenClaw (`channels.whatsapp.textChunkLimit`, 4,000; `streaming.chunkMode` `length` or `newline`) |
+| Markdown → WhatsApp markup for the model's reply | OpenClaw |
+| Help menu, "start over" | `src/whatsapp/handler.ts` |
+| Tables, headings, links → WhatsApp-safe text; a 3,500-character cap | `src/whatsapp/format.ts` |
+| Listing cards | `listingCard()` in `format.ts`, used by property search |
+| A friendly reply instead of an exception | `handler.ts` |
+
+### Pipeline
+
+```text
+WhatsApp ──► OpenClaw channel ──► model ──► idx_assistant(message)
+                                              │ handleWhatsAppMessage()
+                                              │   "hi" / "help" / "what can you do?"  → HELP_TEXT
+                                              │   "start over" / "new search" / "reset" → clearSession(), ask for a city
+                                              │   anything else → orchestrate() (Week 9)
+                                              │   formatForWhatsApp() → fitForWhatsApp(3,500)
+                                              │   exception → "Sorry, I hit an issue. Please try again."
+                                              ▼
+                           toToolResult(): status + guidance + forOpenClawMarkdown(reply)
+                                              ▼
+                           model copies the reply ──► OpenClaw Markdown → WhatsApp ──► user
+```
+
+`onWhatsAppMessage(message, userId)` keeps the handbook's signature (text in, text out); the plugin uses `handleWhatsAppMessage()`, which returns the full `AgentResult` so the status and guidance still reach the model.
+
+### Listing cards
+
+```text
+🏠 1. *44 Fallbrook, Irvine*
+💰 $735,000 | 🛏 3bd/2ba | 📐 1,084 sqft | Condo
+📅 61 days on market · 📸 25 photos
+```
+
+The photo count comes from `L_PictureCount` (`PhotoCount` in `ListingRow`); "1 day" is singular.
+
+### Design decisions
+
+- **Formatting in code, not left to the model.** The agents' replies (and the knowledge agent's passages, which include Markdown tables) are converted to WhatsApp-safe text before they leave the tool, so the result is the same whichever model is configured. Tables become `• *first cell*: rest · …` lines, since WhatsApp can't show tables.
+- **Cutting at a boundary.** Replies over 3,500 characters (below OpenClaw's 4,000 chunk limit, leaving room for a model's sentence) are cut at the last paragraph break, or failing that a line break, never mid-card or mid-bullet, with a note offering more detail.
+- **Two bold syntaxes.** WhatsApp bold is `*text*`, but OpenClaw reads the model's reply as Markdown, where `*text*` is italic. Text the handler returns uses WhatsApp syntax; `forOpenClawMarkdown()` converts it to `**text**` in the tool result, and OpenClaw converts that back to WhatsApp bold. Underscore italics and inline code are left alone.
+- **The model must relay, not summarize.** The tool result is read by OpenClaw's model, which writes the actual message. The first guidance ("send it as is; you may add one short sentence") led `gemini-3.5-flash-lite` to send only the sentence, as if the cards had already been shown. The guidance now states that the user has not seen the text and that the reply must contain all of it, copied exactly, with at most one added sentence. The same wording applies to mixed (orchestrated) replies.
+- **Greetings go to the tool.** The coordinator's workspace files (`~/.openclaw/workspace/coordinator/IDENTITY.md`, `AGENTS.md`), which OpenClaw injects into every prompt, described a generic "Chief of Staff" persona, and the model answered "Hi" from it. They now describe the IDX Exchange home assistant and tell the model to call `idx_assistant` for greetings, help and "start over". The help regex itself was already case-insensitive.
+- **`help` is a result intent, not a task.** `AgentIntent` gains `"help"`; the orchestrator's `TaskIntent` excludes it, since only the handler produces it.
+
+### Proof (WhatsApp)
+
+"Hi" returns the help menu with bold labels. "3-bedroom homes in Irvine under 1.5M" returns the applied filters and five listing cards, relayed in full by the model.
+
+<img src="docs/images/week10-whatsapp-cards.png" alt="WhatsApp: the help menu, then five Irvine listing cards" width="640">
+
+### Testing
+
+- `npm test` (`test/unit/whatsapp.test.ts`, 12 tests): tables, headings, bold and links converted; WhatsApp issues detected; OpenClaw bold conversion; long replies cut at a paragraph or line break; cards (including "1 day"); the handler's help menu in any capitalization, start over, a thrown error, and an empty reply, using a fake orchestrator.
+- `npm run test:whatsapp` (`test/integration/whatsapp.test.ts`, 7 tests), against MySQL and the embedding provider: a scripted conversation (help menu, a three-step search, "more like #2", an Irvine market question, a knowledge question with a table, the mixed Pasadena request, start over). Every reply is checked for WhatsApp formatting and length, and the transcript is printed.
+
+---
+
+## 12. OpenClaw Integration
 
 ### How a WhatsApp message reaches the agents
 
@@ -687,7 +761,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 12. Runtime and Tooling
+## 13. Runtime and Tooling
 
 - TypeScript runs directly on Node (24.22.1+, which the OpenClaw submodule requires) using built-in type stripping; there is no build step.
 - Because of that, type-only imports must use `import type` / `import { type X }`, and relative imports include the `.ts` extension.
@@ -698,7 +772,7 @@ Before this plugin existed, OpenClaw answered real estate questions from its own
 
 ---
 
-## 13. Data Notes
+## 14. Data Notes
 
 Profiling the local `california_sold` import (October 2026):
 

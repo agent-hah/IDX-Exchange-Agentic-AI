@@ -7,6 +7,7 @@
     "test:db": "node --test --test-concurrency=1 test/integration/propertySearch.test.ts test/integration/marketStats.test.ts test/integration/recommendation.test.ts test/integration/orchestrator.test.ts",
     "test:semantic": "node --test test/integration/semanticSearch.test.ts",
     "test:rag": "node --test test/integration/knowledge.test.ts",
+    "test:whatsapp": "node --test test/integration/whatsapp.test.ts",
     "typecheck": "tsc --noEmit",
     "embed:listings": "node src/scripts/buildListingEmbeddings.ts",
     "index:knowledge": "node src/scripts/buildKnowledgeIndex.ts",
